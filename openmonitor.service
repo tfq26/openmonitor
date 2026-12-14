@@ -1,0 +1,13 @@
+[Unit]
+Description=OpenMonitor — Minimal OpenRouter Spend & Agent Control
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/ahamkara-spend.env
+ExecStart=%h/.local/bin/ahamkara-spend-web.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

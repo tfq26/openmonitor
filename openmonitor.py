@@ -1,0 +1,642 @@
+#!/usr/bin/env python3
+import json, math, os, subprocess, threading, time, urllib.parse, urllib.request
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
+MGMT = os.environ.get("OPENROUTER_MGMT_KEY", "").strip()
+TS_IP = subprocess.check_output(["tailscale", "ip", "-4"], text=True).splitlines()[0].strip()
+
+STATE_DIR = Path.home() / ".local" / "share"
+STATE_DIR.mkdir(parents=True, exist_ok=True)
+CTRL_FILE = STATE_DIR / "ahamkara-control.json"
+RUNS_FILE = STATE_DIR / "ahamkara-runs.json"
+INTRA_FILE = STATE_DIR / "ahamkara-intraday.json"
+ACTIVE_JOBS = {}
+INTRA_LOCK = threading.Lock()
+
+def load_json(p, default):
+    if p.exists():
+        try: return json.loads(p.read_text())
+        except Exception: pass
+    return default
+
+def save_json(p, obj): p.write_text(json.dumps(obj))
+
+def load_ctrl(): return load_json(CTRL_FILE, {"mode": "auto", "daily_cap": 5.0})
+def save_ctrl(c): save_json(CTRL_FILE, c)
+def load_runs(): return load_json(RUNS_FILE, [])
+def save_runs(r): save_json(RUNS_FILE, r[-30:])
+
+def get_json(url, bearer):
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {bearer}"})
+    with urllib.request.urlopen(req, timeout=8) as r:
+        return json.loads(r.read())
+
+def record_intraday(day_val):
+    now = datetime.now()
+    today_local = now.strftime("%Y-%m-%d")
+    with INTRA_LOCK:
+        st = load_json(INTRA_FILE, {"date": today_local, "pts": []})
+        if st.get("date") != today_local:
+            st = {"date": today_local, "pts": []}
+        pts = st.get("pts", [])
+        ts = int(time.time())
+        if not pts or (ts - pts[-1]["ts"] >= 60 and abs(day_val - pts[-1]["val"]) > 1e-6) or ts - pts[-1]["ts"] >= 300:
+            pts.append({"ts": ts, "hr": now.hour, "val": day_val})
+            st["pts"] = pts[-500:]
+            save_json(INTRA_FILE, st)
+
+def get_hourly_today():
+    now = datetime.now()
+    today_local = now.strftime("%Y-%m-%d")
+    with INTRA_LOCK:
+        st = load_json(INTRA_FILE, {"date": today_local, "pts": []})
+    if st.get("date") != today_local or not st.get("pts"):
+        return [{"label": f"{h:02d}:00", "usage": 0.0} for h in range(now.hour + 1)]
+    pts = st["pts"]
+    by_hr = defaultdict(float)
+    prev_val = pts[0]["val"]
+    for p in pts[1:]:
+        delta = max(0.0, p["val"] - prev_val)
+        by_hr[p["hr"]] += delta
+        prev_val = p["val"]
+    return [{"label": f"{h:02d}:00", "usage": round(by_hr.get(h, 0.0), 6)} for h in range(now.hour + 1)]
+
+def sampler_loop():
+    while True:
+        if KEY:
+            try:
+                d = get_json("https://openrouter.ai/api/v1/key", KEY).get("data", {})
+                record_intraday(float(d.get("usage_daily", 0) or 0))
+            except Exception:
+                pass
+        time.sleep(300)
+
+def calc_worth(usage, tokens, prompt_tok, cached_tok):
+    if tokens <= 0: return 0.0
+    eff_per_m = (usage / tokens) * 1_000_000.0
+    cache_rate = min(1.0, cached_tok / max(prompt_tok, 1))
+    return round(min(100.0, max(0.0, (100.0 / (1.0 + 0.6 * eff_per_m)) * (0.7 + 0.3 * cache_rate))), 1)
+
+def fetch_spend():
+    day = week = month = 0.0
+    rem = None
+    acct_credits = None
+    models = {"day": [], "week": [], "month": []}
+    daily_series = []
+    day_target = ""
+    err = ""
+    if KEY:
+        try:
+            d = get_json("https://openrouter.ai/api/v1/key", KEY).get("data", {})
+            day = float(d.get("usage_daily", 0) or 0)
+            week = float(d.get("usage_weekly", 0) or 0)
+            month = float(d.get("usage_monthly", 0) or 0)
+            rem = float(d["limit_remaining"]) if d.get("limit_remaining") is not None else None
+            record_intraday(day)
+        except Exception as e:
+            err = str(e)
+    if MGMT:
+        try:
+            c = get_json("https://openrouter.ai/api/v1/credits", MGMT).get("data", {})
+            acct_credits = float(c.get("total_credits", 0) or 0) - float(c.get("total_usage", 0) or 0)
+        except Exception as e:
+            err = (err + " | " if err else "") + f"credits: {e}"
+        try:
+            items = get_json("https://openrouter.ai/api/v1/activity", MGMT).get("data", [])
+            all_dates = sorted({str(it.get("date", ""))[:10] for it in items if it.get("date")})
+            now_utc = datetime.now(timezone.utc).date()
+            today_s = now_utc.strftime("%Y-%m-%d")
+            day_target = today_s if today_s in all_dates else (all_dates[-1] if all_dates else today_s)
+            week_s = (now_utc - timedelta(days=6)).strftime("%Y-%m-%d")
+            prev_week_s = (now_utc - timedelta(days=13)).strftime("%Y-%m-%d")
+
+            def empty(): return {"usage": 0.0, "reqs": 0, "tokens": 0, "ptok": 0, "ctok": 0}
+            buckets = {"day": defaultdict(empty), "week": defaultdict(empty), "month": defaultdict(empty), "prev_week": defaultdict(empty), "prior_days": defaultdict(empty)}
+            by_date = defaultdict(float)
+
+            for it in items:
+                m = it.get("model") or it.get("model_permaslug") or "unknown"
+                dt = str(it.get("date", ""))[:10]
+                u = float(it.get("usage", 0) or 0)
+                rq = int(it.get("requests", 0) or 0)
+                pt = int(it.get("prompt_tokens", 0) or 0)
+                ct = int(it.get("cached_tokens", 0) or 0)
+                tk = pt + int(it.get("completion_tokens", 0) or 0) + int(it.get("reasoning_tokens", 0) or 0)
+                if dt: by_date[dt] += u
+                targets = ["month"]
+                if dt >= week_s: targets.append("week")
+                elif dt >= prev_week_s: targets.append("prev_week")
+                if dt == day_target: targets.append("day")
+                elif dt and dt < day_target: targets.append("prior_days")
+                for bk in targets:
+                    buckets[bk][m]["usage"] += u; buckets[bk][m]["reqs"] += rq
+                    buckets[bk][m]["tokens"] += tk; buckets[bk][m]["ptok"] += pt; buckets[bk][m]["ctok"] += ct
+
+            daily_series = [{"date": d_k, "usage": by_date[d_k]} for d_k in sorted(by_date.keys())]
+            if buckets["prev_week"]:
+                cur_rank = {m: i for i, (m, _) in enumerate(sorted(buckets["week"].items(), key=lambda x: x[1]["usage"], reverse=True))}
+                prev_rank = {m: i for i, (m, _) in enumerate(sorted(buckets["prev_week"].items(), key=lambda x: x[1]["usage"], reverse=True))}
+            else:
+                cur_rank = {m: i for i, (m, _) in enumerate(sorted(buckets["day"].items(), key=lambda x: x[1]["usage"], reverse=True))}
+                prev_rank = {m: i for i, (m, _) in enumerate(sorted(buckets["prior_days"].items(), key=lambda x: x[1]["usage"], reverse=True))}
+
+            for bk in ("day", "week", "month"):
+                out = []
+                for m, v in buckets[bk].items():
+                    if v["usage"] <= 0 and v["reqs"] <= 0: continue
+                    worth = calc_worth(v["usage"], v["tokens"], v["ptok"], v["ctok"])
+                    delta = (prev_rank[m] - cur_rank[m]) if (m in cur_rank and m in prev_rank) else (999 if (m in cur_rank and prev_rank) else (-999 if (m in prev_rank and cur_rank) else 0))
+                    out.append({"model": m, "usage": v["usage"], "reqs": v["reqs"], "tokens": v["tokens"], "worth": worth, "delta": delta})
+                out.sort(key=lambda x: x["worth"], reverse=True)
+                models[bk] = out
+        except Exception as e:
+            err = (err + " | " if err else "") + f"activity: {e}"
+
+    ctrl = load_ctrl()
+    eff_mode = ctrl.get("mode", "auto")
+    cap = float(ctrl.get("daily_cap", 5.0) or 5.0)
+    if eff_mode == "auto" and day >= cap: eff_mode = "codex-only"
+    now = time.time()
+    jobs = [{**j, "elapsed": max(0, int(now - j.get("started_at", now)))} for j in ACTIVE_JOBS.values()]
+    return {
+        "day": day, "week": week, "month": month, "rem": rem, "acct_credits": acct_credits,
+        "models": models, "daily": daily_series, "hourly_today": get_hourly_today(),
+        "day_date": day_target if MGMT else "", "has_mgmt": bool(MGMT), "err": err,
+        "mode": ctrl.get("mode", "auto"), "effective_mode": eff_mode, "daily_cap": cap,
+        "jobs": jobs, "recent_runs": load_runs()[::-1][:12],
+    }
+
+HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenMonitor</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23000'/%3E%3Crect x='14' y='36' width='8' height='14' rx='2' fill='%23fff'/%3E%3Crect x='28' y='24' width='8' height='26' rx='2' fill='%23fff'/%3E%3Crect x='42' y='14' width='8' height='36' rx='2' fill='%234ade80'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  html{scroll-behavior:smooth;scroll-snap-type:y proximity}
+  html,body{background:#000;color:#fff;font-family:"Geist",ui-sans-serif,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+  .section{min-height:100vh;scroll-snap-align:start;position:relative;display:flex;flex-direction:column;justify-content:center;padding:32px clamp(20px,4vw,64px)}
+  .hero-wrap{align-items:center;text-align:center}
+  .tabs{position:relative;display:inline-flex;gap:4px;padding:4px;border-radius:9999px;background:#09090b;margin-bottom:28px}
+  .pill{position:absolute;top:4px;left:4px;height:calc(100% - 8px);border-radius:9999px;background:#27272a;transition:transform .42s cubic-bezier(.34,1.56,.64,1),width .42s cubic-bezier(.34,1.56,.64,1);z-index:0}
+  .tab{position:relative;z-index:1;background:none;border:0;color:#71717a;font-family:"Geist",sans-serif;font-size:0.85rem;font-weight:500;letter-spacing:.04em;padding:8px 18px;border-radius:9999px;cursor:pointer;transition:color .2s}
+  .tab.active{color:#fff}
+  .label{font-size:0.9rem;font-weight:500;letter-spacing:.04em;color:#71717a;margin-bottom:12px}
+  .hero{font-size:clamp(4.2rem,15vw,8.5rem);font-weight:500;letter-spacing:-.055em;line-height:1;font-variant-numeric:tabular-nums;transition:color .3s ease;user-select:none}
+  .ctrl-row{margin-top:26px;display:inline-flex;gap:6px;align-items:center}
+  .cbtn{display:inline-flex;align-items:center;gap:7px;background:transparent;border:0;color:#71717a;font-family:"Geist",sans-serif;font-size:0.85rem;font-weight:500;padding:8px 14px;border-radius:8px;cursor:pointer;transition:background .18s ease,color .18s ease}
+  .cbtn:hover{background:#09090b;color:#e4e4e7}
+  .cbtn.active{background:#18181b;color:#fff}
+  .cbtn.paused.active{background:#2a1215;color:#f87171}
+  .cbtn.codex.active{background:#0f291a;color:#4ade80}
+  .cbtn svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  .toast{position:fixed;top:20px;left:50%;transform:translate(-50%,-16px);opacity:0;pointer-events:none;z-index:50;display:inline-flex;align-items:center;gap:10px;padding:10px 16px;border-radius:10px;background:#09090b;color:#fafafa;font-family:"Geist",sans-serif;font-size:0.875rem;font-weight:500;box-shadow:0 12px 32px rgba(0,0,0,.65);transition:opacity .22s ease,transform .22s ease}
+  .toast.show{opacity:1;transform:translate(-50%,0)}
+  .spin{width:14px;height:14px;border:2px solid #3f3f46;border-top-color:#fff;border-radius:50%;animation:sp .6s linear infinite}
+  @keyframes sp{to{transform:rotate(360deg)}}
+  .jobs{margin-top:22px;width:100%;max-width:560px;display:flex;flex-direction:column;gap:8px}
+  .job{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 16px;background:#09090b;border-radius:10px;font-size:0.9rem}
+  .jmeta{text-align:left;color:#d4d4d8;font-variant-numeric:tabular-nums}
+  .jstop{background:#7f1d1d;color:#fecaca;border:0;border-radius:6px;padding:6px 12px;font-family:"Geist",sans-serif;font-size:0.75rem;font-weight:600;cursor:pointer}
+  .err{margin-top:14px;font-size:0.85rem;color:#f87171}
+  .scroll-cue{position:absolute;bottom:24px;left:50%;transform:translateX(-50%);font-size:0.85rem;letter-spacing:.04em;color:#52525b;cursor:pointer;transition:color .2s}
+  .scroll-cue:hover{color:#a1a1aa}
+
+  .reveal{opacity:0;transform:translateY(28px);transition:opacity .48s ease,transform .48s ease;-webkit-mask-image:linear-gradient(to bottom,transparent 0%,#000 44px);mask-image:linear-gradient(to bottom,transparent 0%,#000 44px)}
+  .reveal.visible{opacity:1;transform:translateY(0)}
+
+  .chart-box{width:100%;position:relative}
+  .chart-head{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:24px}
+  .chart-sub{font-size:0.95rem;color:#71717a;margin-top:4px}
+  .ctypes{display:inline-flex;gap:4px;padding:4px;border-radius:9999px;background:#09090b}
+  .ctbtn{background:none;border:0;color:#71717a;font-family:"Geist",sans-serif;font-size:0.8rem;font-weight:500;padding:6px 14px;border-radius:9999px;cursor:pointer;transition:all .18s}
+  .ctbtn.active{background:#27272a;color:#fff}
+  .chart-svg{width:100%;height:340px;display:block;overflow:visible}
+  .chart-pop{position:fixed;pointer-events:none;opacity:0;z-index:40;background:#09090b;color:#fafafa;padding:8px 12px;border-radius:8px;font-size:0.85rem;box-shadow:0 10px 28px rgba(0,0,0,.75);transition:opacity .12s ease;display:flex;align-items:center;gap:8px;font-variant-numeric:tabular-nums}
+  .chart-pop.show{opacity:1}
+
+  .table-stage{justify-content:flex-start;padding-top:64px;padding-bottom:96px}
+  .toolbar{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:20px;flex-wrap:wrap}
+  .title-sm{font-size:1.75rem;font-weight:600;letter-spacing:-.03em;color:#fafafa}
+  .search{background:#09090b;border:0;color:#fff;font-family:"Geist",sans-serif;font-size:1rem;padding:10px 14px;border-radius:8px;outline:none;width:280px}
+  .sort-pills{display:inline-flex;gap:4px;padding:4px;border-radius:9999px;background:#09090b}
+  .spbtn{background:none;border:0;color:#71717a;font-family:"Geist",sans-serif;font-size:0.8rem;font-weight:500;padding:6px 12px;border-radius:9999px;cursor:pointer;transition:all .18s}
+  .spbtn.active{background:#27272a;color:#fff}
+  .mlist{display:flex;flex-direction:column;gap:6px;width:100%}
+  .mcard{background:#050505;border-radius:12px;transition:background .18s ease;overflow:hidden}
+  .mcard:hover,.mcard.open{background:#09090b}
+  .mhead{width:100%;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 18px;background:none;border:0;color:#fff;font-family:"Geist",sans-serif;font-size:clamp(0.95rem,1.4vw,1.2rem);font-weight:500;cursor:pointer;text-align:left}
+  .mname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+  .mright{display:inline-flex;align-items:center;gap:12px;flex-shrink:0;font-size:0.9rem;font-variant-numeric:tabular-nums}
+  .mchev{color:#52525b;transition:transform .24s cubic-bezier(.22,1,.36,1)}
+  .mcard.open .mchev{transform:rotate(180deg);color:#a1a1aa}
+  .mbody-wrap{display:grid;grid-template-rows:0fr;transition:grid-template-rows .28s cubic-bezier(.22,1,.36,1)}
+  .mcard.open .mbody-wrap{grid-template-rows:1fr}
+  .mbody{overflow:hidden}
+  .mgrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;padding:2px 18px 18px}
+  .mstat-k{font-size:0.75rem;color:#71717a;margin-bottom:4px}
+  .mstat-v{font-size:1.1rem;font-weight:600;color:#e4e4e7;font-variant-numeric:tabular-nums}
+  .mfoot{margin-top:14px;padding:10px 18px;display:flex;justify-content:space-between;color:#71717a;font-size:0.9rem;font-variant-numeric:tabular-nums}
+  @media (max-width: 640px){
+    .table-stage{padding:36px 14px 72px}
+    .search{width:100%}
+    .mgrid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  }
+  @media (prefers-reduced-motion:reduce){html{scroll-behavior:auto;scroll-snap-type:none}.pill,.reveal,.hero{transition:none}}
+</style></head>
+<body>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <div id="chart-pop" class="chart-pop"></div>
+
+  <section class="section hero-wrap">
+    <div class="tabs" id="tabs">
+      <div class="pill" id="pill"></div>
+      <button class="tab active" data-key="day" data-label="OpenRouter Spend · Today">Today</button>
+      <button class="tab" data-key="week" data-label="OpenRouter Spend · Week">Week</button>
+      <button class="tab" data-key="month" data-label="OpenRouter Spend · 30D">Month</button>
+      <button class="tab" data-key="rem" data-label="OpenRouter Account Credits">Left</button>
+    </div>
+    <h2 id="hero-label" class="label">OpenRouter Spend · Today</h2>
+    <h1 id="ticker" class="hero">$0.0000</h1>
+    <div class="ctrl-row" id="ctrl-row" role="group" aria-label="Mode toggle">
+      <button class="cbtn" data-mode="auto"><svg viewBox="0 0 24 24"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>Auto</button>
+      <button class="cbtn codex" data-mode="codex-only"><svg viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>Codex Only</button>
+      <button class="cbtn paused" data-mode="paused"><svg viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>Paused</button>
+    </div>
+    <div id="jobs" class="jobs"></div>
+    <div id="err" class="err"></div>
+    <a class="scroll-cue" onclick="document.getElementById('chart-stage').scrollIntoView()">↓ Spend Trend</a>
+  </section>
+
+  <section id="chart-stage" class="section reveal">
+    <div class="chart-box">
+      <div class="chart-head">
+        <div>
+          <h2 id="chart-title" class="title-sm">Today's Spend Trend</h2>
+          <div id="chart-sub" class="chart-sub">Hourly spend recorded today</div>
+        </div>
+        <div class="ctypes" id="ctypes">
+          <button class="ctbtn active" data-type="line">Line</button>
+          <button class="ctbtn" data-type="bar">Bar</button>
+          <button class="ctbtn" data-type="pie">Pie</button>
+        </div>
+      </div>
+      <svg id="chart" class="chart-svg"></svg>
+    </div>
+    <a class="scroll-cue" onclick="document.getElementById('table-stage').scrollIntoView()">↓ Model Breakdown</a>
+  </section>
+
+  <section id="table-stage" class="section table-stage reveal">
+    <div class="toolbar">
+      <h2 id="table-title" class="title-sm">Model Breakdown</h2>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;width:auto">
+        <div class="sort-pills" id="sort-pills">
+          <button class="spbtn active" data-sort="worth">Worth</button>
+          <button class="spbtn" data-sort="usage">Cost</button>
+          <button class="spbtn" data-sort="delta">Move</button>
+          <button class="spbtn" data-sort="model">Name</button>
+        </div>
+        <input id="filter" class="search" type="text" placeholder="Filter models..." />
+      </div>
+    </div>
+    <div id="mlist" class="mlist"></div>
+    <div id="mfoot" class="mfoot"></div>
+  </section>
+
+<script>
+let data = {day:0, week:0, month:0, rem:null, acct_credits:null, models:{day:[],week:[],month:[]}, daily:[], hourly_today:[], jobs:[], mode:"auto", effective_mode:"auto", has_mgmt:false, err:""};
+let activeKey = "day", chartType = "line", chartLocked = false, showKeyLeft = false, current = 0, sortKey = "worth", sortDir = -1, toastTimer = null;
+const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const PALETTE = ["#4ade80","#38bdf8","#fbbf24","#a78bfa","#fb7185","#34d399","#f472b6","#60a5fa"];
+
+function movePill(btn){ const pill = document.getElementById("pill"); pill.style.width = btn.offsetWidth + "px"; pill.style.transform = `translateX(${btn.offsetLeft - 4}px)`; }
+function colorFor(v, key){ if(key === "rem") return "#e4e4e7"; return v >= 10 ? "#f87171" : v >= 2 ? "#fbbf24" : "#4ade80"; }
+function worthColor(w){ return w >= 70 ? "#4ade80" : w >= 40 ? "#fbbf24" : "#f87171"; }
+function moveHtml(d){
+  if(d === 999) return `<span style="color:#4ade80">New</span>`;
+  if(d === -999) return `<span style="color:#52525b">Idle</span>`;
+  if(d > 0) return `<span style="color:#4ade80">↑ ${d}</span>`;
+  if(d < 0) return `<span style="color:#f87171">↓ ${Math.abs(d)}</span>`;
+  return `<span style="color:#52525b">·</span>`;
+}
+
+function animateTo(target, key){
+  const el = document.getElementById("ticker");
+  el.style.color = colorFor(target, key);
+  if(reduced){ el.textContent = "$" + target.toFixed(4); current = target; return; }
+  const start = current, t0 = performance.now(), ms = 750;
+  function step(now){
+    const p = Math.min(1, (now - t0) / ms), ease = 1 - Math.pow(1 - p, 3);
+    el.textContent = "$" + (start + (target - start) * ease).toFixed(4);
+    if(p < 1) requestAnimationFrame(step); else current = target;
+  }
+  requestAnimationFrame(step);
+}
+
+function updateHero(){
+  const btn = document.querySelector(".tab.active"), ticker = document.getElementById("ticker"), label = document.getElementById("hero-label");
+  if(activeKey === "rem"){
+    ticker.style.cursor = "pointer";
+    const hasAcct = data.acct_credits !== null && data.acct_credits !== undefined;
+    if(!showKeyLeft && hasAcct){ label.textContent = "OpenRouter Account Credits"; animateTo(data.acct_credits, "rem"); }
+    else {
+      label.textContent = "OpenRouter Key Cap Left";
+      if(data.rem === null || data.rem === undefined){ ticker.style.color = "#e4e4e7"; ticker.textContent = "Unlimited"; current = 0; }
+      else { animateTo(data.rem, "rem"); }
+    }
+  } else {
+    ticker.style.cursor = "default"; label.textContent = btn.dataset.label; animateTo(data[activeKey] || 0, activeKey);
+  }
+}
+
+function showToast(html){ const el = document.getElementById("toast"); el.innerHTML = html; el.classList.add("show"); clearTimeout(toastTimer); }
+function hideToast(ms=2200){ clearTimeout(toastTimer); toastTimer = setTimeout(() => document.getElementById("toast").classList.remove("show"), ms); }
+async function toastPromise(promise, msgs){
+  showToast(`<span class="spin"></span><span>${msgs.loading}</span>`);
+  try{
+    const res = await promise;
+    showToast(`<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#4ade80" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span>${msgs.success(res)}</span>`);
+    hideToast(2200); return res;
+  }catch(e){
+    showToast(`<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#f87171" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg><span>${msgs.error}</span>`);
+    hideToast(3000); throw e;
+  }
+}
+async function setMode(mode){
+  const names = {"auto":"Auto", "codex-only":"Codex Only", "paused":"Paused"}, label = names[mode] || mode;
+  await toastPromise(fetch("/control", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({mode})}).then(r => { if(!r.ok) throw new Error(); return r.json(); }),
+    { loading: `Switching to ${label}…`, success: () => `Mode set to ${label}.`, error: `Could not switch to ${label}.` });
+  refresh();
+}
+async function stopJob(job_id){
+  await toastPromise(fetch("/jobs/abort", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({job_id})}).then(r => { if(!r.ok) throw new Error(); return r.json(); }),
+    { loading: `Stopping ${job_id}…`, success: () => `Stop signal sent.`, error: `Could not stop job.` });
+  refresh();
+}
+
+function fmtElapsed(s){ return `${Math.floor(s/60)}m ${String(s%60).padStart(2,"0")}s`; }
+function fmtTokens(n){ return n >= 1e6 ? (n/1e6).toFixed(2)+"M" : n >= 1e3 ? (n/1e3).toFixed(1)+"K" : String(n); }
+
+function renderJobsAndCtrl(){
+  document.querySelectorAll(".cbtn").forEach(b => b.classList.toggle("active", b.dataset.mode === data.effective_mode));
+  document.getElementById("jobs").innerHTML = (data.jobs || []).map(j => `
+    <div class="job"><div class="jmeta">#${j.issue_id} · ${j.slug} · <b>${j.agent}</b> · ${fmtElapsed(j.elapsed)}</div>
+    <button class="jstop" onclick="stopJob('${j.job_id}')">${j.abort ? "Stopping..." : "Stop"}</button></div>`).join("");
+}
+
+function buildCalendarDays(daysCount, byDate){
+  const out = [], now = new Date();
+  const base = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  for(let i = daysCount - 1; i >= 0; i--){
+    const d = new Date(base - i * 86400000).toISOString().slice(0, 10);
+    out.push({label: d.slice(5), full: d, usage: byDate[d] || 0});
+  }
+  return out;
+}
+
+function renderChart(){
+  const svg = document.getElementById("chart");
+  document.querySelectorAll(".ctbtn").forEach(b => b.classList.toggle("active", b.dataset.type === chartType));
+  const w = Math.max(320, svg.clientWidth || 900), h = 340;
+  svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+
+  if(chartType === "pie"){
+    const bk = activeKey === "rem" ? "month" : activeKey;
+    const rows = ((data.models && data.models[bk]) || []).filter(r => r.usage > 0);
+    const total = rows.reduce((s,r)=>s+r.usage, 0);
+    document.getElementById("chart-title").textContent = "Model Cost Share";
+    document.getElementById("chart-sub").textContent = total > 0 ? `$${total.toFixed(4)} across ${rows.length} models` : "No model spend in this window";
+    if(!total){ svg.innerHTML = ""; return; }
+    const top = rows.slice(0, 7);
+    const other = rows.slice(7).reduce((s,r)=>s+r.usage, 0);
+    if(other > 0) top.push({model:"Other", usage:other});
+    const cx = w < 640 ? w / 2 : w * 0.35, cy = h / 2, R = Math.min(cx - 20, cy - 16, 132), rIn = R * 0.56;
+    let ang = -Math.PI / 2, paths = "";
+    top.forEach((m, i) => {
+      const frac = m.usage / total, a2 = ang + frac * Math.PI * 2, c = PALETTE[i % PALETTE.length];
+      if(frac >= 0.999){
+        paths += `<circle cx="${cx}" cy="${cy}" r="${R}" fill="${c}" opacity="0.9" onmouseenter="showPop(event,'${m.model}',${m.usage},'${c}','${(frac*100).toFixed(1)}%')" onmousemove="movePop(event)" onmouseleave="hidePop()"/>
+                  <circle cx="${cx}" cy="${cy}" r="${rIn}" fill="#000"/>`;
+      } else {
+        const x1=cx+R*Math.cos(ang), y1=cy+R*Math.sin(ang), x2=cx+R*Math.cos(a2), y2=cy+R*Math.sin(a2);
+        const ix1=cx+rIn*Math.cos(a2), iy1=cy+rIn*Math.sin(a2), ix2=cx+rIn*Math.cos(ang), iy2=cy+rIn*Math.sin(ang);
+        const lg = frac > 0.5 ? 1 : 0;
+        const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} A ${R} ${R} 0 ${lg} 1 ${x2.toFixed(1)} ${y2.toFixed(1)} L ${ix1.toFixed(1)} ${iy1.toFixed(1)} A ${rIn} ${rIn} 0 ${lg} 0 ${ix2.toFixed(1)} ${iy2.toFixed(1)} Z`;
+        paths += `<path d="${d}" fill="${c}" opacity="0.9" style="cursor:pointer;transition:opacity .15s" onmouseenter="showPop(event,'${m.model}',${m.usage},'${c}','${(frac*100).toFixed(1)}%');this.style.opacity=1" onmousemove="movePop(event)" onmouseleave="hidePop();this.style.opacity=0.9"/>`;
+      }
+      ang = a2;
+    });
+    const legend = w >= 640 ? top.map((m, i) => {
+      const lx = w * 0.58, ly = 44 + i * 32, c = PALETTE[i % PALETTE.length];
+      return `<circle cx="${lx}" cy="${ly}" r="5" fill="${c}"/><text x="${lx+14}" y="${ly+4}" fill="#d4d4d8" font-size="13" font-family="Geist,sans-serif">${m.model}</text>
+              <text x="${w-8}" y="${ly+4}" text-anchor="end" fill="#71717a" font-size="13" font-family="Geist,sans-serif">$${m.usage.toFixed(4)}</text>`;
+    }).join("") : "";
+    svg.innerHTML = paths + legend;
+    return;
+  }
+
+  const byDate = {}; (data.daily || []).forEach(p => { byDate[p.date] = p.usage; });
+  let pts = [];
+  if(activeKey === "day"){
+    pts = (data.hourly_today || []).map(p => ({label: p.label, full: `Today ${p.label}`, usage: p.usage}));
+    document.getElementById("chart-title").textContent = "Today's Spend Trend";
+    document.getElementById("chart-sub").textContent = "Hourly spend recorded by servlenovo1";
+  } else if(activeKey === "week"){
+    pts = buildCalendarDays(7, byDate);
+    document.getElementById("chart-title").textContent = "7-Day Spend Trend";
+    document.getElementById("chart-sub").textContent = "Last 7 UTC days";
+  } else {
+    pts = buildCalendarDays(30, byDate);
+    document.getElementById("chart-title").textContent = "30-Day Spend Trend";
+    document.getElementById("chart-sub").textContent = "Last 30 UTC days";
+  }
+  if(!pts.length){ svg.innerHTML = ""; return; }
+
+  const padL = 58, padB = 34, padT = 14, plotW = w - padL - 12, plotH = h - padB - padT;
+  const maxU = Math.max(0.005, ...pts.map(p => p.usage));
+  const grid = [0.25, 0.5, 0.75, 1].map(f => {
+    const gy = padT + plotH * (1 - f);
+    return `<line x1="${padL}" y1="${gy.toFixed(1)}" x2="${w}" y2="${gy.toFixed(1)}" stroke="#18181b" stroke-dasharray="4 4"/>
+            <text x="0" y="${(gy + 4).toFixed(1)}" fill="#52525b" font-size="12" font-family="Geist,sans-serif">$${(maxU * f).toFixed(maxU < 0.1 ? 3 : 2)}</text>`;
+  }).join("");
+
+  if(chartType === "line"){
+    const step = pts.length > 1 ? plotW / (pts.length - 1) : plotW / 2;
+    const coords = pts.map((p, i) => ({
+      x: pts.length > 1 ? padL + i * step : padL + plotW / 2,
+      y: padT + plotH * (1 - p.usage / maxU),
+      ...p
+    }));
+    const lineD = coords.map((c, i) => `${i===0?"M":"L"} ${c.x.toFixed(1)} ${c.y.toFixed(1)}`).join(" ");
+    const areaD = `${lineD} L ${coords[coords.length-1].x.toFixed(1)} ${(padT+plotH).toFixed(1)} L ${coords[0].x.toFixed(1)} ${(padT+plotH).toFixed(1)} Z`;
+    const dots = coords.map((c, i) => {
+      const showLbl = pts.length <= 10 || i % Math.ceil(pts.length / 8) === 0 || i === pts.length - 1;
+      const lbl = showLbl ? `<text x="${c.x.toFixed(1)}" y="${h - 8}" text-anchor="middle" fill="#71717a" font-size="12" font-family="Geist,sans-serif">${c.label}</text>` : "";
+      const col = colorFor(c.usage, "day");
+      return `${lbl}<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="4" fill="${col}" opacity="${c.usage>0?0.95:0.3}" style="cursor:pointer"
+        onmouseenter="showPop(event,'${c.full}',${c.usage},'${col}');this.setAttribute('r',7)" onmousemove="movePop(event)" onmouseleave="hidePop();this.setAttribute('r',4)"/>`;
+    }).join("");
+    svg.innerHTML = `<defs><linearGradient id="ag" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#4ade80" stop-opacity="0.28"/><stop offset="100%" stop-color="#4ade80" stop-opacity="0"/></linearGradient></defs>
+      ${grid}<path d="${areaD}" fill="url(#ag)"/><path d="${lineD}" fill="none" stroke="#4ade80" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>${dots}`;
+    return;
+  }
+
+  const bw = plotW / pts.length;
+  const bars = pts.map((p, i) => {
+    const bh = p.usage > 0 ? Math.max(6, (p.usage / maxU) * plotH) : 2;
+    const rw = Math.max(6, Math.min(72, bw * 0.68));
+    const x = (padL + i * bw + (bw - rw) / 2).toFixed(1), y = (padT + plotH - bh).toFixed(1);
+    const c = p.usage > 0 ? colorFor(p.usage, "day") : "#18181b";
+    const showLbl = pts.length <= 10 || i % Math.ceil(pts.length / 8) === 0 || i === pts.length - 1;
+    const lbl = showLbl ? `<text x="${(padL + i * bw + bw / 2).toFixed(1)}" y="${h - 8}" text-anchor="middle" fill="#71717a" font-size="12" font-family="Geist,sans-serif">${p.label}</text>` : "";
+    return `<rect x="${x}" y="${y}" width="${rw.toFixed(1)}" height="${bh.toFixed(1)}" rx="6" fill="${c}" opacity="0.9" style="cursor:pointer;transition:opacity .15s"
+      onmouseenter="showPop(event,'${p.full}',${p.usage},'${c}');this.style.opacity=1" onmousemove="movePop(event)" onmouseleave="hidePop();this.style.opacity=0.9"/>${lbl}`;
+  }).join("");
+  svg.innerHTML = grid + bars;
+}
+
+function showPop(e, dt, u, c, extra=""){
+  const pop = document.getElementById("chart-pop");
+  pop.innerHTML = `<span style="width:8px;height:8px;border-radius:50%;background:${c};display:inline-block"></span><span style="color:#a1a1aa">${dt}</span><span style="font-weight:600">$${u.toFixed(4)}</span>${extra?`<span style="color:#71717a">(${extra})</span>`:""}`;
+  pop.classList.add("show"); movePop(e);
+}
+function movePop(e){
+  const pop = document.getElementById("chart-pop");
+  pop.style.left = Math.min(window.innerWidth - 240, e.clientX + 12) + "px";
+  pop.style.top = (e.clientY - 44) + "px";
+}
+function hidePop(){ document.getElementById("chart-pop").classList.remove("show"); }
+
+let openModels = new Set();
+function toggleModel(m){
+  if(openModels.has(m)) openModels.delete(m); else openModels.add(m);
+  renderTable();
+}
+
+function renderTable(){
+  const bk = activeKey === "rem" ? "month" : activeKey;
+  const dayTitle = data.day_date ? `Latest Model Breakdown (${data.day_date} UTC)` : "Latest Model Breakdown";
+  const titles = {day: dayTitle, week:"7-Day Model Breakdown", month:"30-Day Model Breakdown"};
+  document.getElementById("table-title").textContent = titles[bk] || "Model Breakdown";
+  document.querySelectorAll(".spbtn").forEach(b => b.classList.toggle("active", b.dataset.sort === sortKey));
+
+  const q = document.getElementById("filter").value.trim().toLowerCase();
+  const list = (data.models && data.models[bk]) || [];
+  const rows = list.filter(r => !q || r.model.toLowerCase().includes(q))
+    .sort((a,b) => { const av = a[sortKey], bv = b[sortKey]; return typeof av === "string" ? av.localeCompare(bv)*sortDir : (av-bv)*sortDir; });
+
+  const mlist = document.getElementById("mlist"), mfoot = document.getElementById("mfoot");
+  if(!rows.length){
+    mlist.innerHTML = `<div style="color:#52525b;text-align:center;padding:28px">${data.has_mgmt ? "No matching models" : "Add OPENROUTER_MGMT_KEY for model breakdown"}</div>`;
+    mfoot.innerHTML = ""; return;
+  }
+  mlist.innerHTML = rows.map(r => {
+    const isOpen = openModels.has(r.model);
+    const safe = r.model.replace(/'/g, "\\'");
+    return `<div class="mcard ${isOpen ? "open" : ""}">
+      <button class="mhead" onclick="toggleModel('${safe}')">
+        <span class="mname">${r.model}</span>
+        <span class="mright">
+          ${sortKey==="worth" ? `<span style="color:${worthColor(r.worth)}">${r.worth.toFixed(1)}</span>` : sortKey==="usage" ? `<span style="color:${colorFor(r.usage,"day")}">$${r.usage.toFixed(4)}</span>` : sortKey==="delta" ? `<span>${moveHtml(r.delta)}</span>` : ""}
+          <svg class="mchev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+        </span>
+      </button>
+      <div class="mbody-wrap"><div class="mbody">
+        <div class="mgrid">
+          <div><div class="mstat-k">Worth</div><div class="mstat-v" style="color:${worthColor(r.worth)}">${r.worth.toFixed(1)}</div></div>
+          <div><div class="mstat-k">Cost</div><div class="mstat-v" style="color:${colorFor(r.usage,"day")}">$${r.usage.toFixed(4)}</div></div>
+          <div><div class="mstat-k">Requests</div><div class="mstat-v">${r.reqs.toLocaleString()}</div></div>
+          <div><div class="mstat-k">Tokens</div><div class="mstat-v">${fmtTokens(r.tokens)}</div></div>
+        </div>
+      </div></div>
+    </div>`;
+  }).join("");
+  const totUsd = rows.reduce((s,r)=>s+r.usage,0);
+  mfoot.innerHTML = `<span>${rows.length} models</span><span style="color:${colorFor(totUsd,"day")}">Total $${totUsd.toFixed(4)}</span>`;
+}
+
+document.querySelectorAll(".tab").forEach(btn => btn.addEventListener("click", () => {
+  document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
+  btn.classList.add("active"); movePill(btn); activeKey = btn.dataset.key;
+  if(!chartLocked) chartType = activeKey === "day" ? "line" : "bar";
+  updateHero(); renderChart(); renderTable();
+}));
+document.querySelectorAll(".ctbtn").forEach(btn => btn.addEventListener("click", () => {
+  chartType = btn.dataset.type; chartLocked = true; renderChart();
+}));
+document.querySelectorAll(".cbtn").forEach(btn => btn.addEventListener("click", () => setMode(btn.dataset.mode)));
+document.getElementById("ticker").addEventListener("click", () => { if(activeKey === "rem"){ showKeyLeft = !showKeyLeft; updateHero(); } });
+document.querySelectorAll(".spbtn").forEach(btn => btn.addEventListener("click", () => {
+  const k = btn.dataset.sort; sortDir = (sortKey === k) ? -sortDir : (k === "model" ? 1 : -1); sortKey = k; renderTable();
+}));
+document.getElementById("filter").addEventListener("input", renderTable);
+window.addEventListener("keydown", e => { if(e.key === "Escape" && openModels.size){ openModels.clear(); renderTable(); } });
+
+const obs = new IntersectionObserver(entries => {
+  entries.forEach(en => en.target.classList.toggle("visible", en.isIntersecting));
+}, {threshold: 0.18});
+document.querySelectorAll(".reveal").forEach(el => obs.observe(el));
+window.addEventListener("resize", () => { movePill(document.querySelector(".tab.active")); renderChart(); });
+
+async function refresh(){
+  try{
+    const r = await fetch("/api", {cache:"no-store"});
+    data = await r.json();
+    updateHero(); renderJobsAndCtrl(); renderChart(); renderTable();
+    document.getElementById("err").textContent = data.err || "";
+  }catch(e){ document.getElementById("err").textContent = e.message; }
+}
+movePill(document.querySelector(".tab.active")); refresh();
+setInterval(refresh, 5000);
+</script></body></html>""".encode()
+
+class H(BaseHTTPRequestHandler):
+    def read_body(self):
+        n = int(self.headers.get("Content-Length", "0") or 0)
+        return json.loads(self.rfile.read(n)) if n else {}
+    def send_json(self, obj, code=200):
+        b = json.dumps(obj).encode()
+        self.send_response(code); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(b)
+    def do_GET(self):
+        if self.path.startswith("/api"): self.send_json(fetch_spend())
+        elif self.path.startswith("/control"):
+            d = fetch_spend()
+            self.send_json({"mode": d["effective_mode"], "raw_mode": d["mode"], "day": d["day"], "daily_cap": d["daily_cap"]})
+        elif self.path.startswith("/jobs/status"):
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            jid = qs.get("id", [""])[0]
+            j = ACTIVE_JOBS.get(jid, {})
+            self.send_json({"abort": bool(j.get("abort")) or load_ctrl().get("mode") == "paused"})
+        else:
+            self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.end_headers(); self.wfile.write(HTML)
+    def do_POST(self):
+        b = self.read_body()
+        if self.path == "/control":
+            c = load_ctrl()
+            if b.get("mode") in ("auto", "codex-only", "paused"): c["mode"] = b["mode"]
+            if "daily_cap" in b: c["daily_cap"] = float(b["daily_cap"])
+            save_ctrl(c); self.send_json(c)
+        elif self.path == "/jobs/start":
+            jid = str(b.get("job_id", ""))
+            ACTIVE_JOBS[jid] = {**b, "started_at": time.time(), "abort": False}
+            self.send_json({"ok": True})
+        elif self.path == "/jobs/abort":
+            jid = str(b.get("job_id", ""))
+            if jid in ACTIVE_JOBS: ACTIVE_JOBS[jid]["abort"] = True
+            self.send_json({"ok": True})
+        elif self.path == "/jobs/finish":
+            jid = str(b.get("job_id", ""))
+            ACTIVE_JOBS.pop(jid, None)
+            runs = load_runs(); runs.append({**b, "finished_at": int(time.time())}); save_runs(runs)
+            self.send_json({"ok": True})
+        else: self.send_json({"error": "not found"}, 404)
+    def log_message(self, *args): pass
+
+threading.Thread(target=sampler_loop, daemon=True).start()
+print(f"Listening on http://{TS_IP}:9099", flush=True)
+ThreadingHTTPServer((TS_IP, 9099), H).serve_forever()
