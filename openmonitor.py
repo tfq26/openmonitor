@@ -298,6 +298,7 @@ HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport"
         <div class="sort-pills" id="sort-pills">
           <button class="spbtn active" data-sort="worth">Worth</button>
           <button class="spbtn" data-sort="usage">Cost</button>
+          <button class="spbtn" data-sort="reqs">Requests</button>
           <button class="spbtn" data-sort="delta">Move</button>
           <button class="spbtn" data-sort="model">Name</button>
         </div>
@@ -542,7 +543,7 @@ function renderTable(){
       <button class="mhead" onclick="toggleModel('${safe}')">
         <span class="mname">${r.model}</span>
         <span class="mright">
-          ${sortKey==="worth" ? `<span style="color:${worthColor(r.worth)}">${r.worth.toFixed(1)}</span>` : sortKey==="usage" ? `<span style="color:${colorFor(r.usage,"day")}">$${r.usage.toFixed(4)}</span>` : sortKey==="delta" ? `<span>${moveHtml(r.delta)}</span>` : ""}
+          ${sortKey==="worth" ? `<span style="color:${worthColor(r.worth)}">${r.worth.toFixed(1)}</span>` : sortKey==="usage" ? `<span style="color:${colorFor(r.usage,"day")}">$${r.usage.toFixed(4)}</span>` : sortKey==="reqs" ? `<span style="color:#a1a1aa">${r.reqs.toLocaleString()}</span>` : sortKey==="delta" ? `<span>${moveHtml(r.delta)}</span>` : ""}
           <svg class="mchev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
         </span>
       </button>
