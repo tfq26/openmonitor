@@ -28,7 +28,7 @@ def save_json(p, obj): p.write_text(json.dumps(obj))
 def load_ctrl(): return load_json(CTRL_FILE, {"mode": "auto", "daily_cap": 5.0})
 def save_ctrl(c): save_json(CTRL_FILE, c)
 def load_runs(): return load_json(RUNS_FILE, [])
-def save_runs(r): save_json(RUNS_FILE, r[-30:])
+def save_runs(r): save_json(RUNS_FILE, r[-500:])
 
 def get_json(url, bearer):
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {bearer}"})
@@ -168,6 +168,28 @@ def fetch_spend():
         "day_date": day_target if MGMT else "", "has_mgmt": bool(MGMT), "err": err,
         "mode": ctrl.get("mode", "auto"), "effective_mode": eff_mode, "daily_cap": cap,
         "jobs": jobs, "recent_runs": load_runs()[::-1][:12],
+        "agent_stats": {
+            ag: {
+                "shipped": v["shipped"],
+                "total": v["total"],
+                "ship_rate": round(v["shipped"] / v["total"], 3) if v["total"] else 0.0,
+                "avg_sec": v["dur"] // v["total"] if v["total"] else 0,
+            }
+            for ag, v in sorted(
+                (
+                    lambda runs: (
+                        lambda m: [
+                            (
+                                m[r.get("agent") or "unknown"].__setitem__("total", m[r.get("agent") or "unknown"]["total"] + 1),
+                                m[r.get("agent") or "unknown"].__setitem__("shipped", m[r.get("agent") or "unknown"]["shipped"] + (1 if (r.get("rc") == 0 or r.get("status") == "shipped") else 0)),
+                                m[r.get("agent") or "unknown"].__setitem__("dur", m[r.get("agent") or "unknown"]["dur"] + int(r.get("duration_sec", 0) or 0)),
+                            )
+                            for r in runs
+                        ] and m or m
+                    )(defaultdict(lambda: {"total": 0, "shipped": 0, "dur": 0}))
+                )(load_runs()).items()
+            )
+        },
     }
 
 HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -632,8 +654,9 @@ class H(BaseHTTPRequestHandler):
             self.send_json({"ok": True})
         elif self.path == "/jobs/finish":
             jid = str(b.get("job_id", ""))
-            ACTIVE_JOBS.pop(jid, None)
-            runs = load_runs(); runs.append({**b, "finished_at": int(time.time())}); save_runs(runs)
+            job = ACTIVE_JOBS.pop(jid, None) or {}
+            dur = int(b.get("duration_sec") or max(0, int(time.time() - job.get("started_at", time.time()))))
+            runs = load_runs(); runs.append({**b, "duration_sec": dur, "finished_at": int(time.time())}); save_runs(runs)
             self.send_json({"ok": True})
         else: self.send_json({"error": "not found"}, 404)
     def log_message(self, *args): pass
