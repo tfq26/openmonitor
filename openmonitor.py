@@ -596,37 +596,63 @@ async function interruptOc(session_id){
   refresh();
 }
 function escHtml(s){ return String(s || "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+function cleanOcTitle(s){
+  let t = String(s.title || s.id || "");
+  if(s.issue_id){
+    t = t.replace(new RegExp("^Issue\\s*#" + s.issue_id + "\\s*[:\-]?\\s*", "i"), "");
+    return `#${escHtml(s.issue_id)} · ${escHtml(t || s.title)}`;
+  }
+  return escHtml(t);
+}
 function renderOpenCodeSection(){
-  const el = document.getElementById("oc-sessions-list");
-  if(!el) return;
   const D = (typeof data !== "undefined" ? data : null);
   if(!D) return;
   const active = D.opencode_active || [];
-  const recent = (D.opencode_sessions || []).filter(s => !s.active).slice(0, 6);
-  const all = active.concat(recent);
-  if(!all.length){
-    el.innerHTML = `<div style="color:#52525b;font-size:13px;padding:6px 2px">No OpenCode sessions</div>`;
+  const recent = (D.opencode_sessions || []).filter(s => !s.active).slice(0, 5);
+  const aj = document.getElementById("jobs");
+  if(aj && active.length){
+    const ocRows = active.map(s => {
+      const dur = fmtElapsed(s.elapsed || 0);
+      return `<div style="background:#0a0a0c;border-radius:10px;padding:12px 16px;margin-top:8px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+          <div style="display:flex;align-items:center;gap:10px;font-size:13.5px;color:#fafafa;min-width:0">
+            <span class="om-dot pulse" style="background:#4ade80;flex-shrink:0"></span>
+            <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:460px">${cleanOcTitle(s)}</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;font-size:12.5px;color:#a1a1aa;flex-shrink:0">
+            <span>${escHtml(s.agent)} · ${dur} · $${Number(s.cost || 0).toFixed(4)}</span>
+            <button class="jstop" onclick="interruptOc('${escHtml(s.id)}')">Stop</button>
+          </div>
+        </div>
+        <div class="t-bar" style="margin-top:8px"><div class="t-fill ind ok"></div></div>
+      </div>`;
+    }).join("");
+    if((D.jobs || []).length === 0){
+      aj.innerHTML = ocRows;
+    } else {
+      aj.innerHTML += ocRows;
+    }
+  }
+  const el = document.getElementById("oc-sessions-list");
+  if(!el) return;
+  if(!recent.length){
+    el.innerHTML = `<div style="color:#52525b;font-size:13px;padding:6px 2px">No recent OpenCode sessions</div>`;
     return;
   }
-  el.innerHTML = all.map(s => {
-    const isAct = !!s.active;
-    const dot = isAct ? "#4ade80" : (s.outcome === "succeeded" ? "#4ade80" : (s.outcome === "failed" ? "#f87171" : "#71717a"));
-    const tag = s.issue_id ? `#${escHtml(s.issue_id)} · ` : "";
-    const dur = isAct ? fmtElapsed(s.elapsed || 0) : fmtElapsed(s.duration_sec || 0);
-    const bar = isAct ? `<div class="t-bar" style="margin-top:8px"><div class="t-fill ind ok"></div></div>` : "";
-    const stop = isAct ? `<button class="jstop" onclick="interruptOc('${escHtml(s.id)}')">Stop</button>` : "";
-    return `<div style="background:#0a0a0c;border-radius:10px;padding:12px 16px">
+  el.innerHTML = recent.map(s => {
+    const isFail = (s.outcome === "failed");
+    const sym = isFail ? `<span style="color:#f87171;font-size:12px;flex-shrink:0">✕</span>` : `<span class="om-dot" style="background:#52525b;flex-shrink:0"></span>`;
+    const dur = fmtElapsed(s.duration_sec || 0);
+    return `<div style="background:#0a0a0c;border-radius:10px;padding:11px 16px">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-        <div style="display:flex;align-items:center;gap:10px;font-size:13.5px;color:#e4e4e7;min-width:0">
-          <span class="om-dot${isAct ? " pulse" : ""}" style="background:${dot};flex-shrink:0"></span>
-          <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:460px">${tag}${escHtml(s.title)}</span>
+        <div style="display:flex;align-items:center;gap:10px;font-size:13.5px;color:#a1a1aa;min-width:0">
+          ${sym}
+          <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:460px">${cleanOcTitle(s)}</span>
         </div>
-        <div style="display:flex;align-items:center;gap:10px;font-size:12.5px;color:#71717a;flex-shrink:0">
-          <span>${escHtml(s.agent)} · ${dur} · $${Number(s.cost || 0).toFixed(4)}</span>
-          ${stop}
+        <div style="font-size:12.5px;color:#52525b;flex-shrink:0">
+          ${escHtml(s.agent)} · ${dur} · $${Number(s.cost || 0).toFixed(4)}
         </div>
       </div>
-      ${bar}
     </div>`;
   }).join("");
 }
