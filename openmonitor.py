@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-import json, math, os, subprocess, threading, time, urllib.parse, urllib.request
+import json
+import re, math, os, subprocess, threading, time, urllib.parse, urllib.request
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -389,6 +390,27 @@ HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport"
     .mgrid{grid-template-columns:repeat(2,minmax(0,1fr))}
   }
   @media (prefers-reduced-motion:reduce){html{scroll-behavior:auto;scroll-snap-type:none}.pill,.reveal,.hero{transition:none}}
+
+  .om-nav{display:flex;gap:20px;align-items:center;margin:0 0 22px 0;padding:0 0 12px 0}
+  .om-nav button{background:none;border:none;color:#71717a;font:inherit;font-size:14px;cursor:pointer;padding:0;display:inline-flex;align-items:center;gap:8px;transition:color .15s}
+  .om-nav button.active{color:#fafafa;font-weight:500}
+  .om-dot{width:7px;height:7px;border-radius:999px;background:#4ade80;display:inline-block}
+  .om-dot.pulse{animation:omPulse 1.4s ease-in-out infinite}
+  @keyframes omPulse{0%,100%{opacity:.35}50%{opacity:1}}
+  .t-sec{margin:0 0 28px 0}
+  .t-h{font-size:13px;color:#71717a;margin:0 0 12px 0;font-weight:500}
+  .t-row{padding:14px 0;display:flex;flex-direction:column;gap:8px}
+  .t-top{display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap}
+  .t-title{font-size:14px;color:#fafafa;display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+  .t-meta{font-size:12px;color:#71717a;display:flex;align-items:center;gap:10px}
+  .t-bar{height:3px;width:100%;background:#18181b;border-radius:999px;overflow:hidden;position:relative}
+  .t-fill{height:100%;background:#fafafa;border-radius:999px;transition:width .35s ease}
+  .t-fill.ok{background:#4ade80}
+  .t-fill.warn{background:#fbbf24}
+  .t-fill.bad{background:#f87171}
+  .t-fill.ind{width:38%;position:absolute;animation:omSlide 1.6s ease-in-out infinite}
+  @keyframes omSlide{0%{left:-38%}100%{left:100%}}
+  .t-empty{font-size:13px;color:#52525b;padding:8px 0}
 </style></head>
 <body>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
@@ -534,7 +556,8 @@ async function setMode(mode){
   const names = {"auto":"Auto", "codex-only":"Codex Only", "paused":"Paused"}, label = names[mode] || mode;
   await toastPromise(fetch("/control", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({mode})}).then(r => { if(!r.ok) throw new Error(); return r.json(); }),
     { loading: `Switching to ${label}…`, success: () => `Mode set to ${label}.`, error: `Could not switch to ${label}.` });
-  refresh();
+  switchPage(currentPage);
+refresh();
 }
 async function stopJob(job_id){
   await toastPromise(fetch("/jobs/abort", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({job_id})}).then(r => { if(!r.ok) throw new Error(); return r.json(); }),
@@ -549,6 +572,107 @@ async function dismissJob(job_id){
 
 function fmtElapsed(s){ return `${Math.floor(s/60)}m ${String(s%60).padStart(2,"0")}s`; }
 function fmtTokens(n){ return n >= 1e6 ? (n/1e6).toFixed(2)+"M" : n >= 1e3 ? (n/1e3).toFixed(1)+"K" : String(n); }
+
+let currentPage = (location.hash === "#tasks") ? "tasks" : "spend";
+function switchPage(page){
+  currentPage = (page === "tasks") ? "tasks" : "spend";
+  location.hash = currentPage;
+  const vs = document.getElementById("view-spend");
+  const vt = document.getElementById("view-tasks");
+  const ns = document.getElementById("nav-spend");
+  const nt = document.getElementById("nav-tasks");
+  if(vs) vs.style.display = currentPage === "spend" ? "" : "none";
+  if(vt) vt.style.display = currentPage === "tasks" ? "" : "none";
+  if(ns) ns.classList.toggle("active", currentPage === "spend");
+  if(nt) nt.classList.toggle("active", currentPage === "tasks");
+}
+async function interruptOc(session_id){
+  await toastPromise(fetch("/opencode/interrupt", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({session_id})}).then(r => r.json()).then(d => { if(!d.ok) throw new Error(); return d; }),
+    { loading: "Interrupting session...", success: () => "Interrupt sent.", error: "Could not interrupt session." });
+  refresh();
+}
+function escHtml(s){ return String(s || "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+function renderTasksView(){
+  if(!DATA) return;
+  const jobs = DATA.jobs || [];
+  const ocActive = DATA.opencode_active || [];
+  const ocRecent = DATA.opencode_sessions || [];
+  const runs = (DATA.recent_runs || []).slice(0, 10);
+  const liveCount = jobs.length + ocActive.length;
+  const badge = document.getElementById("nav-tasks-badge");
+  const cnt = document.getElementById("nav-tasks-count");
+  if(badge && cnt){
+    badge.style.display = liveCount > 0 ? "inline-flex" : "none";
+    cnt.textContent = String(liveCount);
+  }
+  const ctrl = document.getElementById("tasks-ctrl");
+  if(ctrl){
+    const modes = ["auto", "codex-only", "paused"];
+    const cur = DATA.mode || "auto";
+    ctrl.innerHTML = `<div class="t-meta" style="gap:14px"><span>mode</span>` +
+      modes.map(m => `<button onclick="setMode('${m}')" style="background:none;border:none;font:inherit;font-size:13px;cursor:pointer;padding:0;color:${cur===m?'#fafafa':'#52525b'}">${m}</button>`).join("") +
+      `</div>`;
+  }
+  const lj = document.getElementById("tasks-live-jobs");
+  if(lj){
+    lj.innerHTML = jobs.length ? jobs.map(j => {
+      const pct = Math.max(0, Math.min(100, Number(j.pct != null ? j.pct : 15)));
+      const cls = j.abort ? "bad" : (j.stuck ? "warn" : (pct >= 100 ? "ok" : ""));
+      const step = j.abort ? "stopping..." : (j.step || "running");
+      const btn = j.abort
+        ? `<button class="jstop" onclick="dismissJob('${j.job_id}')">dismiss</button>`
+        : `<button class="jstop" onclick="stopJob('${j.job_id}')">stop</button>`;
+      return `<div class="t-row">
+        <div class="t-top">
+          <div class="t-title"><span>#${escHtml(j.issue_id || "?")}</span><span style="color:#d4d4d8">${escHtml(j.slug || j.job_id)}</span></div>
+          <div class="t-meta"><span>${escHtml(j.agent || "agent")}</span><span>${escHtml(step)}</span><span>${pct}%</span><span>${fmtElapsed(j.elapsed || 0)}</span>${btn}</div>
+        </div>
+        <div class="t-bar"><div class="t-fill ${cls}" style="width:${pct}%"></div></div>
+      </div>`;
+    }).join("") : `<div class="t-empty">no active build jobs</div>`;
+  }
+  const lo = document.getElementById("tasks-live-oc");
+  if(lo){
+    lo.innerHTML = ocActive.length ? ocActive.map(s => {
+      const tag = s.issue_id ? `<span>#${escHtml(s.issue_id)}</span>` : "";
+      return `<div class="t-row">
+        <div class="t-top">
+          <div class="t-title">${tag}<span style="color:#d4d4d8">${escHtml(s.title)}</span></div>
+          <div class="t-meta"><span>${escHtml(s.agent)}</span><span>${fmtElapsed(s.elapsed || 0)}</span><span>$${Number(s.cost || 0).toFixed(4)}</span><button class="jstop" onclick="interruptOc('${escHtml(s.id)}')">stop</button></div>
+        </div>
+        <div class="t-bar"><div class="t-fill ind ok"></div></div>
+      </div>`;
+    }).join("") : `<div class="t-empty">no active opencode sessions</div>`;
+  }
+  const ro = document.getElementById("tasks-recent-oc");
+  if(ro){
+    const list = ocRecent.filter(s => !s.active).slice(0, 6);
+    ro.innerHTML = list.length ? list.map(s => {
+      const tag = s.issue_id ? `#${escHtml(s.issue_id)} ` : "";
+      const col = s.outcome === "succeeded" ? "#4ade80" : (s.outcome === "failed" ? "#f87171" : "#71717a");
+      return `<div class="t-row" style="padding:10px 0">
+        <div class="t-top">
+          <div class="t-title"><span class="om-dot" style="background:${col}"></span><span>${tag}${escHtml(s.title)}</span></div>
+          <div class="t-meta"><span>${escHtml(s.agent)}</span><span>${fmtElapsed(s.duration_sec || 0)}</span><span>$${Number(s.cost || 0).toFixed(4)}</span></div>
+        </div>
+      </div>`;
+    }).join("") : `<div class="t-empty">no recent opencode sessions</div>`;
+  }
+  const rr = document.getElementById("tasks-recent-runs");
+  if(rr){
+    rr.innerHTML = runs.length ? runs.map(r => {
+      const ok = (r.rc === 0 || r.status === "shipped");
+      const col = ok ? "#4ade80" : "#f87171";
+      const rsn = r.reason || (ok ? "shipped" : `exit-${r.rc}`);
+      return `<div class="t-row" style="padding:10px 0">
+        <div class="t-top">
+          <div class="t-title"><span class="om-dot" style="background:${col}"></span><span>#${escHtml(r.issue_id || "?")}</span><span style="color:#d4d4d8">${escHtml(r.slug || "")}</span></div>
+          <div class="t-meta"><span>${escHtml(r.agent || "")}</span><span>${escHtml(rsn)}</span><span>${fmtElapsed(r.duration_sec || 0)}</span></div>
+        </div>
+      </div>`;
+    }).join("") : `<div class="t-empty">no recent runs</div>`;
+  }
+}
 
 function renderJobsAndCtrl(){
   document.querySelectorAll(".cbtn").forEach(b => b.classList.toggle("active", b.dataset.mode === data.effective_mode));
@@ -582,6 +706,8 @@ function renderJobsAndCtrl(){
       <div style="color:#71717a;flex-shrink:0">${r.agent||"?"} · ${fmtElapsed(dur)}</div>
     </div>`;
   }).join("") : `<div class="run-empty">No recent runs yet</div>`;
+
+  renderTasksView();
 }
 
 function buildCalendarDays(daysCount, byDate){
@@ -835,6 +961,31 @@ class H(BaseHTTPRequestHandler):
                 ACTIVE_JOBS[jid]["abort"] = True
                 ACTIVE_JOBS[jid]["aborted_at"] = time.time()
             self.send_json({"ok": True})
+        elif self.path == "/jobs/step":
+            jid = str(b.get("job_id", ""))
+            if jid in ACTIVE_JOBS:
+                if "step" in b:
+                    ACTIVE_JOBS[jid]["step"] = str(b.get("step", ""))
+                if "pct" in b:
+                    try:
+                        ACTIVE_JOBS[jid]["pct"] = max(0, min(100, int(float(b.get("pct", 0)))))
+                    except Exception:
+                        pass
+            self.send_json({"ok": True})
+        elif self.path == "/opencode/interrupt":
+            sid = str(b.get("session_id", ""))
+            ok = False
+            if sid and re.match(r"^[A-Za-z0-9_-]+$", sid):
+                try:
+                    import subprocess
+                    oc_bin = str(Path.home() / ".local/bin/opencode")
+                    if not Path(oc_bin).exists():
+                        oc_bin = "opencode"
+                    subprocess.run([oc_bin, "api", "POST", f"/api/session/{sid}/interrupt"], timeout=5, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    ok = True
+                except Exception:
+                    ok = False
+            self.send_json({"ok": ok})
         elif self.path == "/jobs/dismiss":
             jid = str(b.get("job_id", ""))
             ACTIVE_JOBS.pop(jid, None)
