@@ -488,7 +488,11 @@ HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport"
       <h2 class="task-sec-h">Active Jobs</h2>
       <div id="jobs" style="display:flex;flex-direction:column;gap:10px"></div>
     </section>
-    <section>
+        <section class="task-sec">
+      <h2 class="task-sec-h">OpenCode Sessions</h2>
+      <div id="oc-sessions-list" style="display:flex;flex-direction:column;gap:8px"></div>
+    </section>
+<section>
       <h2 class="task-sec-h">Recent Runs</h2>
       <div id="recent-runs" style="display:flex;flex-direction:column;gap:6px"></div>
     </section>
@@ -592,6 +596,40 @@ async function interruptOc(session_id){
   refresh();
 }
 function escHtml(s){ return String(s || "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+function renderOpenCodeSection(){
+  const el = document.getElementById("oc-sessions-list");
+  if(!el) return;
+  const D = (typeof data !== "undefined" ? data : null);
+  if(!D) return;
+  const active = D.opencode_active || [];
+  const recent = (D.opencode_sessions || []).filter(s => !s.active).slice(0, 6);
+  const all = active.concat(recent);
+  if(!all.length){
+    el.innerHTML = `<div style="color:#52525b;font-size:13px;padding:6px 2px">No OpenCode sessions</div>`;
+    return;
+  }
+  el.innerHTML = all.map(s => {
+    const isAct = !!s.active;
+    const dot = isAct ? "#4ade80" : (s.outcome === "succeeded" ? "#4ade80" : (s.outcome === "failed" ? "#f87171" : "#71717a"));
+    const tag = s.issue_id ? `#${escHtml(s.issue_id)} · ` : "";
+    const dur = isAct ? fmtElapsed(s.elapsed || 0) : fmtElapsed(s.duration_sec || 0);
+    const bar = isAct ? `<div class="t-bar" style="margin-top:8px"><div class="t-fill ind ok"></div></div>` : "";
+    const stop = isAct ? `<button class="jstop" onclick="interruptOc('${escHtml(s.id)}')">Stop</button>` : "";
+    return `<div style="background:#0a0a0c;border-radius:10px;padding:12px 16px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+        <div style="display:flex;align-items:center;gap:10px;font-size:13.5px;color:#e4e4e7;min-width:0">
+          <span class="om-dot${isAct ? " pulse" : ""}" style="background:${dot};flex-shrink:0"></span>
+          <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:460px">${tag}${escHtml(s.title)}</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:10px;font-size:12.5px;color:#71717a;flex-shrink:0">
+          <span>${escHtml(s.agent)} · ${dur} · $${Number(s.cost || 0).toFixed(4)}</span>
+          ${stop}
+        </div>
+      </div>
+      ${bar}
+    </div>`;
+  }).join("");
+}
 function renderTasksView(){
   const D = (typeof data !== 'undefined' ? data : null);
   if(!D) return;
@@ -709,6 +747,7 @@ function renderJobsAndCtrl(){
   }).join("") : `<div class="run-empty">No recent runs yet</div>`;
 
   renderTasksView();
+  renderOpenCodeSection();
 }
 
 function buildCalendarDays(daysCount, byDate){
