@@ -241,6 +241,19 @@ HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport"
   html{scroll-behavior:smooth;scroll-snap-type:y proximity}
   html,body{background:#000;color:#fff;font-family:"Geist",ui-sans-serif,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
   .section{min-height:100vh;scroll-snap-align:start;position:relative;display:flex;flex-direction:column;justify-content:center;padding:32px clamp(20px,4vw,64px)}
+  .topbar{position:fixed;top:0;left:0;right:0;height:60px;display:flex;align-items:center;justify-content:space-between;padding:0 clamp(16px,3vw,32px);z-index:45;background:linear-gradient(to bottom,rgba(0,0,0,.92),rgba(0,0,0,0))}
+  .brand{display:inline-flex;align-items:center;gap:8px;font-size:0.9rem;font-weight:600;letter-spacing:-.02em;color:#fafafa}
+  .vnav{display:inline-flex;gap:4px;padding:4px;border-radius:9999px;background:#09090b}
+  .vbtn{display:inline-flex;align-items:center;gap:7px;background:none;border:0;color:#71717a;font-family:"Geist",sans-serif;font-size:0.82rem;font-weight:500;padding:6px 14px;border-radius:9999px;cursor:pointer;transition:all .18s}
+  .vbtn.active{background:#27272a;color:#fff}
+  .live-dot{width:7px;height:7px;border-radius:50%;background:#4ade80;display:inline-block}
+  .mode-ind{font-size:0.78rem;color:#71717a;display:inline-flex;align-items:center;gap:6px}
+  .view-hidden{display:none!important}
+  .tasks-wrap{min-height:100vh;padding:92px clamp(20px,4vw,64px) 96px;max-width:960px;margin:0 auto;display:flex;flex-direction:column;gap:36px}
+  .task-sec-h{font-size:1.15rem;font-weight:600;letter-spacing:-.02em;color:#fafafa;margin-bottom:14px}
+  .run-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;background:#050505;border-radius:10px;font-size:0.9rem;color:#d4d4d8;font-variant-numeric:tabular-nums}
+  .run-row:hover{background:#09090b}
+  .run-empty{color:#52525b;font-size:0.95rem;padding:24px 0}
   .hero-wrap{align-items:center;text-align:center}
   .tabs{position:relative;display:inline-flex;gap:4px;padding:4px;border-radius:9999px;background:#09090b;margin-bottom:28px}
   .pill{position:absolute;top:4px;left:4px;height:calc(100% - 8px);border-radius:9999px;background:#27272a;transition:transform .42s cubic-bezier(.34,1.56,.64,1),width .42s cubic-bezier(.34,1.56,.64,1);z-index:0}
@@ -312,7 +325,18 @@ HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport"
 <body>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <div id="chart-pop" class="chart-pop"></div>
-
+  <header class="topbar">
+    <div class="brand">
+      <svg width="20" height="20" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#111"/><rect x="14" y="36" width="8" height="14" rx="2" fill="#fff"/><rect x="28" y="24" width="8" height="26" rx="2" fill="#fff"/><rect x="42" y="14" width="8" height="36" rx="2" fill="#4ade80"/></svg>
+      <span>OpenMonitor</span>
+    </div>
+    <nav class="vnav" aria-label="View switch">
+      <button class="vbtn active" data-view="spend">Spend</button>
+      <button class="vbtn" data-view="tasks">Tasks <span id="task-badge" style="display:none"></span></button>
+    </nav>
+    <div class="mode-ind"><span id="mode-dot" class="live-dot" style="background:#52525b"></span><span id="mode-txt">auto</span></div>
+  </header>
+  <div id="view-spend">
   <section class="section hero-wrap">
     <div class="tabs" id="tabs">
       <div class="pill" id="pill"></div>
@@ -328,7 +352,6 @@ HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport"
       <button class="cbtn codex" data-mode="codex-only"><svg viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>Codex Only</button>
       <button class="cbtn paused" data-mode="paused"><svg viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>Paused</button>
     </div>
-    <div id="jobs" class="jobs"></div>
     <div id="err" class="err"></div>
     <a class="scroll-cue" onclick="document.getElementById('chart-stage').scrollIntoView()">↓ Spend Trend</a>
   </section>
@@ -369,6 +392,17 @@ HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport"
     <div id="mfoot" class="mfoot"></div>
   </section>
 
+  </div>
+  <main id="view-tasks" class="tasks-wrap view-hidden">
+    <section>
+      <h2 class="task-sec-h">Active Jobs</h2>
+      <div id="jobs" style="display:flex;flex-direction:column;gap:10px"></div>
+    </section>
+    <section>
+      <h2 class="task-sec-h">Recent Runs</h2>
+      <div id="recent-runs" style="display:flex;flex-direction:column;gap:6px"></div>
+    </section>
+  </main>
 <script>
 let data = {day:0, week:0, month:0, rem:null, acct_credits:null, models:{day:[],week:[],month:[]}, daily:[], hourly_today:[], jobs:[], mode:"auto", effective_mode:"auto", has_mgmt:false, err:""};
 let activeKey = "day", chartType = "line", chartLocked = false, showKeyLeft = false, current = 0, sortKey = "worth", sortDir = -1, toastTimer = null;
@@ -450,9 +484,36 @@ function fmtTokens(n){ return n >= 1e6 ? (n/1e6).toFixed(2)+"M" : n >= 1e3 ? (n/
 
 function renderJobsAndCtrl(){
   document.querySelectorAll(".cbtn").forEach(b => b.classList.toggle("active", b.dataset.mode === data.effective_mode));
-  document.getElementById("jobs").innerHTML = (data.jobs || []).map(j => `
-    <div class="job"><div class="jmeta">#${j.issue_id} · ${j.slug} · <b>${j.agent}</b> · ${fmtElapsed(j.elapsed)}</div>
-    <button class="jstop" onclick="${j.abort ? `dismissJob('${j.job_id}')` : `stopJob('${j.job_id}')`}">${j.abort ? "Dismiss" : "Stop"}</button></div>`).join("");
+  const m = data.effective_mode || "auto";
+  document.getElementById("mode-txt").textContent = m;
+  document.getElementById("mode-dot").style.background = m === "paused" ? "#f87171" : m === "codex-only" ? "#fbbf24" : "#4ade80";
+  const jobs = data.jobs || [];
+  const badge = document.getElementById("task-badge");
+  if(jobs.length){ badge.style.display = "inline-flex"; badge.style.alignItems = "center"; badge.style.gap = "5px"; badge.innerHTML = `<span class="live-dot"></span>${jobs.length}`; }
+  else { badge.style.display = "none"; }
+  const jEl = document.getElementById("jobs");
+  jEl.innerHTML = jobs.length ? jobs.map(j => `
+    <div class="job">
+      <div class="jtop">
+        <div class="jmeta">#${j.issue_id} · ${j.slug} · <b>${j.agent}</b> · ${fmtElapsed(j.elapsed)}</div>
+        <button class="jstop" onclick="${j.abort ? `dismissJob('${j.job_id}')` : `stopJob('${j.job_id}')`}">${j.abort ? "Dismiss" : "Stop"}</button>
+      </div>
+      <div class="jbar-bg"><div class="jbar-fg" style="width:${j.pct||10}%;background:${j.stuck?"#f87171":"#4ade80"}"></div></div>
+      <div class="jstep">${j.step||"Working"} · ${j.pct||10}%</div>
+    </div>`).join("") : `<div class="run-empty">No active tasks — idle</div>`;
+  const rr = document.getElementById("recent-runs");
+  const runs = data.recent_runs || [];
+  rr.innerHTML = runs.length ? runs.map(r => {
+    const ok = r.rc === 0 || r.status === "shipped";
+    const dur = Number(r.duration_sec || 0);
+    return `<div class="run-row">
+      <div style="display:flex;align-items:center;gap:10px;min-width:0;overflow:hidden">
+        <span style="color:${ok?"#4ade80":"#f87171"};font-weight:700">${ok?"✓":"✕"}</span>
+        <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">#${r.issue_id||"?"} · ${r.slug||""}</span>
+      </div>
+      <div style="color:#71717a;flex-shrink:0">${r.agent||"?"} · ${fmtElapsed(dur)}</div>
+    </div>`;
+  }).join("") : `<div class="run-empty">No recent runs yet</div>`;
 }
 
 function buildCalendarDays(daysCount, byDate){
@@ -657,6 +718,15 @@ async function refresh(){
     document.getElementById("err").textContent = data.err || "";
   }catch(e){ document.getElementById("err").textContent = e.message; }
 }
+
+document.querySelectorAll(".vbtn").forEach(btn => btn.addEventListener("click", () => {
+  const v = btn.dataset.view;
+  document.querySelectorAll(".vbtn").forEach(b => b.classList.toggle("active", b === btn));
+  document.getElementById("view-spend").classList.toggle("view-hidden", v !== "spend");
+  document.getElementById("view-tasks").classList.toggle("view-hidden", v !== "tasks");
+  if(v === "spend"){ movePill(document.querySelector(".tab.active")); renderChart(); }
+  window.scrollTo({top: 0, behavior: "instant"});
+}));
 movePill(document.querySelector(".tab.active")); refresh();
 setInterval(refresh, 5000);
 </script></body></html>""".encode()
