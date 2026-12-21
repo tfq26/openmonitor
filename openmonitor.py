@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+import os
 import re, math, os, subprocess, threading, time, urllib.parse, urllib.request
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -284,6 +285,104 @@ def enrich_jobs_with_logs(jobs):
             j["stage"] = "coding"
     return out
 
+
+_RM_CACHE = {"ts": 0.0, "issues": [], "enabled": False, "repo": ""}
+
+def _load_om_env():
+    env = dict(os.environ)
+    ef = Path.home() / ".config/openmonitor/env"
+    if ef.exists():
+        for raw in ef.read_text().splitlines():
+            ln = raw.strip()
+            if not ln or ln.startswith("#") or "=" not in ln:
+                continue
+            k, v = ln.split("=", 1)
+            env.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+    return env
+
+def fetch_roadmap(jobs, oc_active, recent_runs):
+    now = time.time()
+    env = _load_om_env()
+    base = (env.get("FORGEJO_API_BASE") or "").rstrip("/")
+    repo = env.get("FORGEJO_REPO") or ""
+    tok = env.get("FORGEJO_TOKEN") or env.get("FORGEJO_API_TOKEN") or ""
+    if not base or not repo or not tok:
+        return {"enabled": False, "repo": repo, "summary": {}, "items": []}
+
+    if now - _RM_CACHE["ts"] >= 60.0 or _RM_CACHE["repo"] != repo:
+        issues = []
+        try:
+            url = f"{base}/repos/{repo}/issues?state=all&type=issues&limit=100"
+            req = urllib.request.Request(url, headers={"Authorization": f"token {tok}", "User-Agent": "openmonitor"})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                raw = json.loads(r.read())
+            if isinstance(raw, list):
+                issues = raw
+        except Exception:
+            issues = _RM_CACHE["issues"]
+        _RM_CACHE.update({"ts": now, "issues": issues, "enabled": True, "repo": repo})
+
+    live_by_id = {}
+    for j in jobs or []:
+        iid = str(j.get("issue_id") or "")
+        if iid:
+            live_by_id[iid] = {"source": "build", "stage": j.get("stage") or "coding", "agent": j.get("agent") or "", "elapsed": int(j.get("elapsed") or 0)}
+    for s in oc_active or []:
+        iid = str(s.get("issue_id") or "")
+        if iid and iid not in live_by_id:
+            live_by_id[iid] = {"source": "opencode", "stage": "active", "agent": s.get("agent") or "", "elapsed": int(s.get("elapsed") or 0)}
+
+    run_by_id = {}
+    for r in recent_runs or []:
+        iid = str(r.get("issue_id") or "")
+        if iid and iid not in run_by_id:
+            run_by_id[iid] = r
+
+    items = []
+    counts = {"in_progress": 0, "blocked": 0, "planned": 0, "shipped": 0}
+    for iss in _RM_CACHE["issues"]:
+        if not isinstance(iss, dict):
+            continue
+        num = str(iss.get("number") or "")
+        if not num:
+            continue
+        labels = [str(lb.get("name") or "").lower() for lb in (iss.get("labels") or []) if isinstance(lb, dict)]
+        is_closed = str(iss.get("state") or "") == "closed"
+        live = live_by_id.get(num)
+        run = run_by_id.get(num)
+        if live and not is_closed:
+            status = "in_progress"
+        elif is_closed:
+            status = "shipped"
+        elif any(k in lb for lb in labels for k in ("blocked", "needs-review", "escalated")):
+            status = "blocked"
+        else:
+            status = "planned"
+        counts[status] += 1
+        ms = iss.get("milestone")
+        items.append({
+            "id": num,
+            "title": str(iss.get("title") or f"Issue #{num}"),
+            "url": str(iss.get("html_url") or ""),
+            "status": status,
+            "milestone": str(ms.get("title") or "") if isinstance(ms, dict) else "",
+            "labels": labels[:3],
+            "stage": live["stage"] if live else "",
+            "agent": (live["agent"] if live else (str(run.get("agent") or "") if run else "")),
+            "sha": str(run.get("commit_sha") or "") if run else "",
+            "duration_sec": int(run.get("duration_sec") or 0) if run else 0,
+            "updated_at": str(iss.get("updated_at") or ""),
+        })
+
+    total = len(items)
+    pct = round((counts["shipped"] / total) * 100) if total else 0
+    return {
+        "enabled": True,
+        "repo": repo,
+        "summary": {**counts, "total": total, "pct": pct},
+        "items": items,
+    }
+
 def get_json(url, bearer):
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {bearer}"})
     with urllib.request.urlopen(req, timeout=8) as r:
@@ -429,6 +528,7 @@ def fetch_spend():
         "bottlenecks": bottlenecks,
         "opencode_active": fetch_opencode_sessions()[0],
         "opencode_sessions": fetch_opencode_sessions()[1],
+        "roadmap": fetch_roadmap(jobs, fetch_opencode_sessions()[0], load_runs()),
     }
 
 HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -580,6 +680,7 @@ HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport"
     <nav class="vnav" aria-label="View switch">
       <button class="vbtn active" data-view="spend">Spend</button>
       <button class="vbtn" data-view="tasks">Tasks <span id="task-badge" style="display:none"></span></button>
+      <button class="vbtn" data-view="roadmap">Roadmap</button>
     </nav>
     <div class="mode-ind"><span id="mode-dot" class="live-dot" style="background:#52525b"></span><span id="mode-txt">auto</span></div>
   </header>
@@ -653,6 +754,16 @@ HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport"
       <h2 class="task-sec-h">Recent Runs</h2>
       <div id="recent-runs" style="display:flex;flex-direction:column;gap:6px"></div>
     </section>
+  </main>
+  <main id="view-roadmap" class="tasks-wrap view-hidden">
+    <section class="task-sec">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:10px">
+        <h2 class="task-sec-h" style="margin:0">Roadmap</h2>
+        <span id="rm-pct" style="font-size:12.5px;color:#71717a;font-variant-numeric:tabular-nums"></span>
+      </div>
+      <div id="rm-summary" class="aj-card" style="gap:10px"></div>
+    </section>
+    <div id="rm-groups"></div>
   </main>
 <script>
 let data = {day:0, week:0, month:0, rem:null, acct_credits:null, models:{day:[],week:[],month:[]}, daily:[], hourly_today:[], jobs:[], mode:"auto", effective_mode:"auto", has_mgmt:false, err:""};
@@ -761,6 +872,70 @@ function cleanOcTitle(s){
   }
   return escHtml(t);
 }
+
+function renderRoadmap(){
+  const D = (typeof data !== "undefined" ? data : null);
+  const sumEl = document.getElementById("rm-summary");
+  const grpEl = document.getElementById("rm-groups");
+  const pctEl = document.getElementById("rm-pct");
+  if(!D || !sumEl || !grpEl) return;
+  const rm = D.roadmap || {};
+  if(!rm.enabled){
+    if(pctEl) pctEl.textContent = "";
+    sumEl.innerHTML = `<div style="color:#52525b;font-size:13px">Configure FORGEJO_API_BASE, FORGEJO_REPO, and FORGEJO_TOKEN in ~/.config/openmonitor/env</div>`;
+    grpEl.innerHTML = "";
+    return;
+  }
+  const s = rm.summary || {};
+  const total = Number(s.total || 0);
+  const pct = Number(s.pct || 0);
+  if(pctEl) pctEl.textContent = `${s.shipped || 0} / ${total} shipped · ${pct}%`;
+  sumEl.innerHTML = `
+    <div class="aj-track" style="height:4px"><div class="aj-fill" style="width:${pct}%"></div></div>
+    <div style="display:flex;gap:16px;flex-wrap:wrap;font-size:12.5px;color:#71717a;font-variant-numeric:tabular-nums">
+      <span><span style="color:#4ade80">●</span> ${s.in_progress || 0} in progress</span>
+      <span><span style="color:#fbbf24">!</span> ${s.blocked || 0} blocked</span>
+      <span><span style="color:#a1a1aa">○</span> ${s.planned || 0} planned</span>
+      <span><span style="color:#52525b">✓</span> ${s.shipped || 0} shipped</span>
+    </div>`;
+  const items = rm.items || [];
+  const sections = [
+    ["in_progress", "In Progress", 10],
+    ["blocked", "Blocked", 10],
+    ["planned", "Planned", 25],
+    ["shipped", "Shipped", 15],
+  ];
+  grpEl.innerHTML = sections.map(([key, title, cap]) => {
+    const list = items.filter(x => x.status === key).slice(0, cap);
+    if(!list.length) return "";
+    const rows = list.map(x => {
+      const icon = key === "in_progress"
+        ? `<span class="om-dot pulse" style="background:#4ade80;flex-shrink:0"></span>`
+        : key === "blocked"
+          ? `<span style="color:#fbbf24;font-size:12px;flex-shrink:0">!</span>`
+          : key === "shipped"
+            ? `<span style="color:#4ade80;font-size:12px;flex-shrink:0">✓</span>`
+            : `<span class="om-dot" style="background:#3f3f46;flex-shrink:0"></span>`;
+      const right = key === "in_progress"
+        ? `${escHtml(x.stage || "active")}${x.agent ? " · " + escHtml(x.agent) : ""}`
+        : key === "shipped"
+          ? `${x.sha ? escHtml(x.sha) : (x.agent ? escHtml(x.agent) : "shipped")}${x.duration_sec ? " · " + fmtElapsed(x.duration_sec) : ""}`
+          : (x.milestone ? escHtml(x.milestone) : "queued");
+      const href = x.url ? `href="${escHtml(x.url)}" target="_blank" rel="noopener"` : "";
+      const tag = x.url ? "a" : "div";
+      return `<${tag} ${href} style="text-decoration:none;background:#0a0a0c;border-radius:10px;padding:11px 16px;display:flex;justify-content:space-between;align-items:center;gap:12px">
+        <span style="display:flex;align-items:center;gap:10px;font-size:13.5px;color:${key==='shipped'?'#a1a1aa':'#e4e4e7'};min-width:0">
+          ${icon}
+          <span style="color:#71717a;flex-shrink:0">#${escHtml(x.id)}</span>
+          <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:460px">${escHtml(x.title)}</span>
+        </span>
+        <span style="font-size:12.5px;color:${key==='in_progress'?'#4ade80':'#52525b'};flex-shrink:0;font-variant-numeric:tabular-nums">${right}</span>
+      </${tag}>`;
+    }).join("");
+    return `<section class="task-sec" style="margin-top:22px"><h2 class="task-sec-h">${title}</h2><div style="display:flex;flex-direction:column;gap:8px">${rows}</div></section>`;
+  }).join("");
+}
+
 function renderOpenCodeSection(){
   const D = (typeof data !== "undefined" ? data : null);
   if(!D) return;
@@ -993,6 +1168,7 @@ function renderJobsAndCtrl(){
 
   renderActiveJobsCards(data);
   renderOpenCodeSection();
+  renderRoadmap();
 }
 
 function buildCalendarDays(daysCount, byDate){
@@ -1203,6 +1379,7 @@ document.querySelectorAll(".vbtn").forEach(btn => btn.addEventListener("click", 
   document.querySelectorAll(".vbtn").forEach(b => b.classList.toggle("active", b === btn));
   document.getElementById("view-spend").classList.toggle("view-hidden", v !== "spend");
   document.getElementById("view-tasks").classList.toggle("view-hidden", v !== "tasks");
+  document.getElementById("view-roadmap").classList.toggle("view-hidden", v !== "roadmap");
   if(v === "spend"){ movePill(document.querySelector(".tab.active")); renderChart(); }
   window.scrollTo({top: 0, behavior: "instant"});
 }));
