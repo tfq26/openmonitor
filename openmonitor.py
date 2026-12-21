@@ -593,11 +593,12 @@ async function interruptOc(session_id){
 }
 function escHtml(s){ return String(s || "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 function renderTasksView(){
-  if(!DATA) return;
-  const jobs = DATA.jobs || [];
-  const ocActive = DATA.opencode_active || [];
-  const ocRecent = DATA.opencode_sessions || [];
-  const runs = (DATA.recent_runs || []).slice(0, 10);
+  const D = (typeof data !== 'undefined' ? data : null);
+  if(!D) return;
+  const jobs = D.jobs || [];
+  const ocActive = D.opencode_active || [];
+  const ocRecent = D.opencode_sessions || [];
+  const runs = (D.recent_runs || []).slice(0, 10);
   const liveCount = jobs.length + ocActive.length;
   const badge = document.getElementById("nav-tasks-badge");
   const cnt = document.getElementById("nav-tasks-count");
@@ -608,7 +609,7 @@ function renderTasksView(){
   const ctrl = document.getElementById("tasks-ctrl");
   if(ctrl){
     const modes = ["auto", "codex-only", "paused"];
-    const cur = DATA.mode || "auto";
+    const cur = D.mode || "auto";
     ctrl.innerHTML = `<div class="t-meta" style="gap:14px"><span>mode</span>` +
       modes.map(m => `<button onclick="setMode('${m}')" style="background:none;border:none;font:inherit;font-size:13px;cursor:pointer;padding:0;color:${cur===m?'#fafafa':'#52525b'}">${m}</button>`).join("") +
       `</div>`;
