@@ -85,6 +85,72 @@ def build_agent_diagnostics(runs_all, active_jobs):
             bottlenecks.append(f"stuck live job #{j.get('issue_id')} ({j.get('agent')}, {j.get('elapsed')}s)")
     return agent_stats, dict(fail_reasons), bottlenecks
 
+
+_OC_CACHE = {"ts": 0.0, "active": [], "recent": []}
+
+def _parse_issue_num(title):
+    import re as _re
+    m = _re.search(r"#(\d+)", title or "")
+    return m.group(1) if m else ""
+
+def fetch_opencode_sessions():
+    import subprocess
+    now = time.time()
+    if now - _OC_CACHE["ts"] < 5.0:
+        return _OC_CACHE["active"], _OC_CACHE["recent"]
+    active, recent = [], []
+    try:
+        oc_bin = str(Path.home() / ".local/bin/opencode")
+        if not Path(oc_bin).exists():
+            oc_bin = "opencode"
+        act_raw = subprocess.check_output(
+            [oc_bin, "api", "GET", "/api/session/active"],
+            timeout=3, stderr=subprocess.DEVNULL
+        ).decode("utf-8", "ignore")
+        act_data = json.loads(act_raw).get("data", {})
+        active_ids = set(act_data.keys()) if isinstance(act_data, dict) else set()
+
+        ses_raw = subprocess.check_output(
+            [oc_bin, "api", "GET", "/api/session"],
+            timeout=4, stderr=subprocess.DEVNULL
+        ).decode("utf-8", "ignore")
+        ses_data = json.loads(ses_raw)
+        items = ses_data if isinstance(ses_data, list) else ses_data.get("sessions", ses_data.get("data", []))
+        now_ms = now * 1000.0
+        for s in items[:15]:
+            if not isinstance(s, dict):
+                continue
+            t = s.get("time") or {}
+            busy = float(t.get("busy") or 0)
+            idle = float(t.get("idle") or 0)
+            sid = str(s.get("id") or "")
+            is_active = (sid in active_ids) or (busy > 0 and busy > idle)
+            title = str(s.get("title") or sid)
+            cost = float(s.get("cost") or 0.0)
+            elapsed = max(0, int((now_ms - busy) / 1000.0)) if is_active and busy > 0 else 0
+            dur = max(0, int((idle - busy) / 1000.0)) if (busy > 0 and idle >= busy) else elapsed
+            entry = {
+                "id": sid,
+                "title": title,
+                "issue_id": _parse_issue_num(title),
+                "agent": str(s.get("agent") or "opencode"),
+                "model": str((s.get("model") or {}).get("id") or ""),
+                "cost": round(cost, 4),
+                "outcome": "running" if is_active else str(s.get("outcome") or "idle"),
+                "active": is_active,
+                "elapsed": elapsed,
+                "duration_sec": dur,
+                "updated_ms": int(t.get("updated") or 0),
+                "directory": str((s.get("location") or {}).get("directory") or ""),
+            }
+            if is_active:
+                active.append(entry)
+            recent.append(entry)
+    except Exception:
+        pass
+    _OC_CACHE.update({"ts": now, "active": active, "recent": recent[:8]})
+    return active, recent[:8]
+
 def get_json(url, bearer):
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {bearer}"})
     with urllib.request.urlopen(req, timeout=8) as r:
@@ -228,6 +294,8 @@ def fetch_spend():
         "agent_stats": agent_stats,
         "fail_reasons": fail_reasons,
         "bottlenecks": bottlenecks,
+        "opencode_active": fetch_opencode_sessions()[0],
+        "opencode_sessions": fetch_opencode_sessions()[1],
     }
 
 HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
