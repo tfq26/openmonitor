@@ -30,6 +30,61 @@ def save_ctrl(c): save_json(CTRL_FILE, c)
 def load_runs(): return load_json(RUNS_FILE, [])
 def save_runs(r): save_json(RUNS_FILE, r[-500:])
 
+
+def prune_jobs(now):
+    for jid in list(ACTIVE_JOBS.keys()):
+        j = ACTIVE_JOBS[jid]
+        if j.get("abort") and (now - j.get("aborted_at", now)) > 30:
+            ACTIVE_JOBS.pop(jid, None)
+        elif (now - j.get("started_at", now)) > 7200:
+            ACTIVE_JOBS.pop(jid, None)
+
+def build_agent_diagnostics(runs_all, active_jobs):
+    ag_map = defaultdict(lambda: {"total": 0, "shipped": 0, "att1": 0, "dur": 0})
+    fail_reasons = defaultdict(int)
+    for r in runs_all:
+        ag = r.get("agent") or "unknown"
+        ag_map[ag]["total"] += 1
+        ok = (r.get("rc") == 0 or r.get("status") == "shipped")
+        if ok:
+            ag_map[ag]["shipped"] += 1
+            if int(r.get("attempts", 0) or 0) == 1:
+                ag_map[ag]["att1"] += 1
+        else:
+            reason = r.get("reason") or r.get("status") or f"exit-{r.get('rc', '?')}"
+            fail_reasons[str(reason)] += 1
+        ag_map[ag]["dur"] += int(r.get("duration_sec", 0) or 0)
+
+    agent_stats = {
+        ag: {
+            "shipped": v["shipped"],
+            "total": v["total"],
+            "ship_rate": round(v["shipped"] / v["total"], 3) if v["total"] else 0.0,
+            "att1_rate": round(v["att1"] / v["total"], 3) if v["total"] else 0.0,
+            "avg_sec": v["dur"] // v["total"] if v["total"] else 0,
+        }
+        for ag, v in sorted(ag_map.items())
+    }
+
+    bottlenecks = []
+    avgs = [s["avg_sec"] for s in agent_stats.values() if s["total"] >= 3 and s["avg_sec"] > 0]
+    med_avg = sorted(avgs)[len(avgs) // 2] if avgs else 600
+    for ag, s in agent_stats.items():
+        if s["total"] >= 3:
+            if s["avg_sec"] > max(900, med_avg * 1.8):
+                bottlenecks.append(f"{ag} avg {s['avg_sec']}s (>1.8x median {med_avg}s)")
+            if s["att1_rate"] > 0 and s["att1_rate"] < 0.6:
+                bottlenecks.append(f"{ag} att-1 pass rate {int(s['att1_rate']*100)}% ({s['total']} runs)")
+    for rsn, cnt in sorted(fail_reasons.items(), key=lambda x: x[1], reverse=True)[:3]:
+        if cnt >= 2:
+            bottlenecks.append(f"{cnt}x {rsn} failures")
+    for j in active_jobs:
+        av = agent_stats.get(j.get("agent", ""), {}).get("avg_sec") or 600
+        j["stuck"] = bool(j.get("elapsed", 0) > max(600, av * 2))
+        if j["stuck"]:
+            bottlenecks.append(f"stuck live job #{j.get('issue_id')} ({j.get('agent')}, {j.get('elapsed')}s)")
+    return agent_stats, dict(fail_reasons), bottlenecks
+
 def get_json(url, bearer):
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {bearer}"})
     with urllib.request.urlopen(req, timeout=8) as r:
@@ -161,35 +216,18 @@ def fetch_spend():
     cap = float(ctrl.get("daily_cap", 5.0) or 5.0)
     if eff_mode == "auto" and day >= cap: eff_mode = "codex-only"
     now = time.time()
+    prune_jobs(now)
     jobs = [{**j, "elapsed": max(0, int(now - j.get("started_at", now)))} for j in ACTIVE_JOBS.values()]
+    agent_stats, fail_reasons, bottlenecks = build_agent_diagnostics(load_runs(), jobs)
     return {
         "day": day, "week": week, "month": month, "rem": rem, "acct_credits": acct_credits,
         "models": models, "daily": daily_series, "hourly_today": get_hourly_today(),
         "day_date": day_target if MGMT else "", "has_mgmt": bool(MGMT), "err": err,
         "mode": ctrl.get("mode", "auto"), "effective_mode": eff_mode, "daily_cap": cap,
         "jobs": jobs, "recent_runs": load_runs()[::-1][:12],
-        "agent_stats": {
-            ag: {
-                "shipped": v["shipped"],
-                "total": v["total"],
-                "ship_rate": round(v["shipped"] / v["total"], 3) if v["total"] else 0.0,
-                "avg_sec": v["dur"] // v["total"] if v["total"] else 0,
-            }
-            for ag, v in sorted(
-                (
-                    lambda runs: (
-                        lambda m: [
-                            (
-                                m[r.get("agent") or "unknown"].__setitem__("total", m[r.get("agent") or "unknown"]["total"] + 1),
-                                m[r.get("agent") or "unknown"].__setitem__("shipped", m[r.get("agent") or "unknown"]["shipped"] + (1 if (r.get("rc") == 0 or r.get("status") == "shipped") else 0)),
-                                m[r.get("agent") or "unknown"].__setitem__("dur", m[r.get("agent") or "unknown"]["dur"] + int(r.get("duration_sec", 0) or 0)),
-                            )
-                            for r in runs
-                        ] and m or m
-                    )(defaultdict(lambda: {"total": 0, "shipped": 0, "dur": 0}))
-                )(load_runs()).items()
-            )
-        },
+        "agent_stats": agent_stats,
+        "fail_reasons": fail_reasons,
+        "bottlenecks": bottlenecks,
     }
 
 HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -401,6 +439,11 @@ async function stopJob(job_id){
     { loading: `Stopping ${job_id}…`, success: () => `Stop signal sent.`, error: `Could not stop job.` });
   refresh();
 }
+async function dismissJob(job_id){
+  await toastPromise(fetch("/jobs/dismiss", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({job_id})}).then(r => { if(!r.ok) throw new Error(); return r.json(); }),
+    { loading: `Clearing ${job_id}…`, success: () => `Job dismissed.`, error: `Could not dismiss job.` });
+  refresh();
+}
 
 function fmtElapsed(s){ return `${Math.floor(s/60)}m ${String(s%60).padStart(2,"0")}s`; }
 function fmtTokens(n){ return n >= 1e6 ? (n/1e6).toFixed(2)+"M" : n >= 1e3 ? (n/1e3).toFixed(1)+"K" : String(n); }
@@ -409,7 +452,7 @@ function renderJobsAndCtrl(){
   document.querySelectorAll(".cbtn").forEach(b => b.classList.toggle("active", b.dataset.mode === data.effective_mode));
   document.getElementById("jobs").innerHTML = (data.jobs || []).map(j => `
     <div class="job"><div class="jmeta">#${j.issue_id} · ${j.slug} · <b>${j.agent}</b> · ${fmtElapsed(j.elapsed)}</div>
-    <button class="jstop" onclick="stopJob('${j.job_id}')">${j.abort ? "Stopping..." : "Stop"}</button></div>`).join("");
+    <button class="jstop" onclick="${j.abort ? `dismissJob('${j.job_id}')` : `stopJob('${j.job_id}')`}">${j.abort ? "Dismiss" : "Stop"}</button></div>`).join("");
 }
 
 function buildCalendarDays(daysCount, byDate){
@@ -650,7 +693,13 @@ class H(BaseHTTPRequestHandler):
             self.send_json({"ok": True})
         elif self.path == "/jobs/abort":
             jid = str(b.get("job_id", ""))
-            if jid in ACTIVE_JOBS: ACTIVE_JOBS[jid]["abort"] = True
+            if jid in ACTIVE_JOBS:
+                ACTIVE_JOBS[jid]["abort"] = True
+                ACTIVE_JOBS[jid]["aborted_at"] = time.time()
+            self.send_json({"ok": True})
+        elif self.path == "/jobs/dismiss":
+            jid = str(b.get("job_id", ""))
+            ACTIVE_JOBS.pop(jid, None)
             self.send_json({"ok": True})
         elif self.path == "/jobs/finish":
             jid = str(b.get("job_id", ""))
