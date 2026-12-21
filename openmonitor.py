@@ -15,7 +15,28 @@ STATE_DIR.mkdir(parents=True, exist_ok=True)
 CTRL_FILE = STATE_DIR / "ahamkara-control.json"
 RUNS_FILE = STATE_DIR / "ahamkara-runs.json"
 INTRA_FILE = STATE_DIR / "ahamkara-intraday.json"
-ACTIVE_JOBS = {}
+ACTIVE_JOBS_FILE = Path.home() / ".local/share/ahamkara-active-jobs.json"
+
+def load_active_jobs():
+    try:
+        if ACTIVE_JOBS_FILE.exists():
+            d = json.loads(ACTIVE_JOBS_FILE.read_text())
+            if isinstance(d, dict):
+                return d
+    except Exception:
+        pass
+    return {}
+
+def save_active_jobs():
+    try:
+        ACTIVE_JOBS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = ACTIVE_JOBS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(ACTIVE_JOBS))
+        tmp.replace(ACTIVE_JOBS_FILE)
+    except Exception:
+        pass
+
+ACTIVE_JOBS = load_active_jobs()
 INTRA_LOCK = threading.Lock()
 
 def load_json(p, default):
@@ -33,12 +54,17 @@ def save_runs(r): save_json(RUNS_FILE, r[-500:])
 
 
 def prune_jobs(now):
+    changed = False
     for jid in list(ACTIVE_JOBS.keys()):
         j = ACTIVE_JOBS[jid]
         if j.get("abort") and (now - j.get("aborted_at", now)) > 30:
             ACTIVE_JOBS.pop(jid, None)
+            changed = True
         elif (now - j.get("started_at", now)) > 7200:
             ACTIVE_JOBS.pop(jid, None)
+            changed = True
+    if changed:
+        save_active_jobs()
 
 def build_agent_diagnostics(runs_all, active_jobs):
     ag_map = defaultdict(lambda: {"total": 0, "shipped": 0, "att1": 0, "dur": 0})
@@ -151,6 +177,112 @@ def fetch_opencode_sessions():
         pass
     _OC_CACHE.update({"ts": now, "active": active, "recent": recent[:8]})
     return active, recent[:8]
+
+
+STAGE_ORDER = ["init", "coding", "format", "qa", "visual_qa", "merge"]
+
+def _infer_stage_from_log(text, fallback="coding"):
+    t = text.lower()
+    if "attempt_locked_merge" in t or "squash-merge" in t or "pushed to origin" in t or "pushing to" in t:
+        return "merge"
+    if "stage 3" in t or "visual qa" in t or "snap.sh" in t or "analyze-gameplay" in t:
+        return "visual_qa"
+    if "running " in t and "qa.sh" in t or "all tests passed" in t or "stage 1" in t or "stage 2" in t:
+        return "qa"
+    if "auto-format" in t or "fmt.sh" in t:
+        return "format"
+    if "codex exec" in t or "opencode run" in t or "attempt 1" in t or "attempt 2" in t or "attempt 3" in t:
+        return "coding"
+    return fallback
+
+def _tail_log_info(log_path):
+    try:
+        lp = Path(log_path)
+        if not lp.exists():
+            return None, None, None
+        st = lp.stat()
+        age = max(0, int(time.time() - st.st_mtime))
+        size = st.st_size
+        with lp.open("rb") as f:
+            if size > 12000:
+                f.seek(size - 12000)
+            chunk = f.read().decode("utf-8", "ignore")
+        lines = [ln.strip() for ln in chunk.splitlines() if ln.strip() and not ln.strip().startswith("===")]
+        last_line = lines[-1][:140] if lines else ""
+        stage = _infer_stage_from_log(chunk)
+        return stage, last_line, age
+    except Exception:
+        return None, None, None
+
+def _find_latest_ship_log(issue_id):
+    if not issue_id:
+        return None
+    log_dir = Path.home() / "Projects/Ahamkara/logs"
+    if not log_dir.exists():
+        return None
+    matches = sorted(log_dir.glob(f"ship-{issue_id}-*.log"), key=lambda x: x.stat().st_mtime, reverse=True)
+    return str(matches[0]) if matches else None
+
+def _discover_live_ship_jobs(existing):
+    import subprocess
+    found = []
+    seen = {str(j.get("issue_id", "")) for j in existing}
+    try:
+        out = subprocess.check_output(["pgrep", "-af", "ship-wave\\.sh|ship\\.sh"], timeout=2, stderr=subprocess.DEVNULL).decode("utf-8", "ignore")
+        for ln in out.splitlines():
+            m = re.search(r"ship-wave\.sh\s+(\d+):([A-Za-z0-9_-]+)", ln)
+            if not m:
+                m = re.search(r"ship\.sh\s+(\d+)\s+([A-Za-z0-9_-]+)", ln)
+            if not m:
+                continue
+            iid, agent = m.group(1), m.group(2)
+            if iid in seen:
+                continue
+            seen.add(iid)
+            lp = _find_latest_ship_log(iid)
+            slug = f"issue-{iid}"
+            elapsed = 0
+            if lp:
+                pm = re.search(rf"ship-{iid}-(.+?)-\d{{8}}T", Path(lp).name)
+                if pm:
+                    slug = pm.group(1)
+                try:
+                    elapsed = max(0, int(time.time() - Path(lp).stat().st_ctime))
+                except Exception:
+                    elapsed = 0
+            found.append({
+                "job_id": f"auto-{iid}",
+                "issue_id": iid,
+                "slug": slug,
+                "agent": agent,
+                "stage": "coding",
+                "attempt": 1,
+                "elapsed": elapsed,
+                "log_file": lp,
+                "abort": False,
+                "auto": True,
+            })
+    except Exception:
+        pass
+    return found
+
+def enrich_jobs_with_logs(jobs):
+    out = list(jobs) + _discover_live_ship_jobs(jobs)
+    for j in out:
+        lp = j.get("log_file") or _find_latest_ship_log(str(j.get("issue_id", "")))
+        if lp:
+            j["log_file"] = lp
+            inferred, last_line, age = _tail_log_info(lp)
+            if inferred and (not j.get("stage") or j.get("auto") or STAGE_ORDER.index(inferred) >= STAGE_ORDER.index(j["stage"]) if j.get("stage") in STAGE_ORDER else True):
+                j["stage"] = inferred
+            if last_line is not None:
+                j["last_line"] = last_line
+            if age is not None:
+                j["log_age_sec"] = age
+                j["stalled"] = age > 180
+        if not j.get("stage"):
+            j["stage"] = "coding"
+    return out
 
 def get_json(url, bearer):
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {bearer}"})
@@ -284,7 +416,7 @@ def fetch_spend():
     if eff_mode == "auto" and day >= cap: eff_mode = "codex-only"
     now = time.time()
     prune_jobs(now)
-    jobs = [{**j, "elapsed": max(0, int(now - j.get("started_at", now)))} for j in ACTIVE_JOBS.values()]
+    jobs = enrich_jobs_with_logs([{**j, "elapsed": max(0, int(now - j.get("started_at", now)))} for j in ACTIVE_JOBS.values()])
     agent_stats, fail_reasons, bottlenecks = build_agent_diagnostics(load_runs(), jobs)
     return {
         "day": day, "week": week, "month": month, "rem": rem, "acct_credits": acct_credits,
@@ -427,6 +559,15 @@ HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport"
   .aj-btn{background:transparent;border:1px solid #27272a;color:#a1a1aa;font:inherit;font-size:12px;padding:4px 10px;border-radius:7px;cursor:pointer;transition:color .15s,border-color .15s,background .15s}
   .aj-btn:hover{color:#fafafa;border-color:#52525b;background:#18181b}
   .aj-btn.danger:hover{color:#fca5a5;border-color:#7f1d1d;background:rgba(127,29,29,.2)}
+
+  .aj-stages{display:flex;gap:6px;flex-wrap:wrap}
+  .aj-stg{font-size:11.5px;padding:3px 9px;border-radius:999px;background:#111113;color:#52525b;display:inline-flex;align-items:center;gap:5px}
+  .aj-stg.done{color:#4ade80;background:rgba(74,222,128,.08)}
+  .aj-stg.active{color:#fafafa;background:#18181b;font-weight:500}
+  .aj-stg.active.stall{color:#fbbf24;background:rgba(251,191,36,.1)}
+  .aj-log{color:#71717a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:78%;font-size:12px}
+  .aj-age{font-size:11.5px;color:#52525b;flex-shrink:0}
+  .aj-age.stall{color:#fbbf24}
 </style></head>
 <body>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
@@ -755,6 +896,20 @@ function renderTasksView(){
   }
 }
 
+const AJ_STAGES = [
+  ["init", "Init"],
+  ["coding", "Coding"],
+  ["format", "Format"],
+  ["qa", "QA"],
+  ["visual_qa", "Visual QA"],
+  ["merge", "Merge"],
+];
+function fmtAge(s){
+  if(s == null) return "";
+  if(s < 60) return `${s}s ago`;
+  const m = Math.floor(s / 60);
+  return s >= 180 ? `quiet ${m}m` : `${m}m ago`;
+}
 function renderActiveJobsCards(D){
   const el = document.getElementById("jobs");
   if(!el || !D) return;
@@ -764,13 +919,21 @@ function renderActiveJobsCards(D){
     return;
   }
   el.innerHTML = jobs.map(j => {
-    const pct = Math.max(0, Math.min(100, Number(j.pct != null ? j.pct : 15)));
-    const cls = j.abort ? "bad" : (j.stuck ? "warn" : "");
-    const step = j.abort ? "Stopping..." : (j.step || "Running");
-    const dotCol = j.abort ? "#f87171" : (j.stuck ? "#fbbf24" : "#4ade80");
+    const curStage = String(j.stage || "coding");
+    const curIdx = Math.max(0, AJ_STAGES.findIndex(x => x[0] === curStage));
+    const stalled = !!j.stalled && !j.abort;
+    const dotCol = j.abort ? "#f87171" : (stalled ? "#fbbf24" : "#4ade80");
+    const pills = AJ_STAGES.map(([id, label], i) => {
+      const cls = i < curIdx ? "done" : (i === curIdx ? (stalled ? "active stall" : "active") : "");
+      const mark = i < curIdx ? "✓ " : (i === curIdx ? "● " : "");
+      const att = (id === "coding" && i === curIdx && j.attempt > 1) ? ` ${j.attempt}/3` : "";
+      return `<span class="aj-stg ${cls}">${mark}${label}${att}</span>`;
+    }).join("");
     const btn = j.abort
       ? `<button class="aj-btn" onclick="dismissJob('${escHtml(j.job_id)}')">Dismiss</button>`
-      : `<button class="aj-btn danger" onclick="stopJob('${escHtml(j.job_id)}')">Stop</button>`;
+      : (j.auto ? `` : `<button class="aj-btn danger" onclick="stopJob('${escHtml(j.job_id)}')">Stop</button>`);
+    const lastLine = j.last_line ? escHtml(j.last_line) : (j.abort ? "Stopping..." : "Running...");
+    const ageTxt = j.log_age_sec != null ? fmtAge(j.log_age_sec) : "";
     return `<div class="aj-card">
       <div class="aj-top">
         <div class="aj-left">
@@ -783,10 +946,10 @@ function renderActiveJobsCards(D){
           ${btn}
         </div>
       </div>
-      <div class="aj-track"><div class="aj-fill ${cls}" style="width:${pct}%"></div></div>
+      <div class="aj-stages">${pills}</div>
       <div class="aj-foot">
-        <span class="aj-step">${escHtml(step)}</span>
-        <span>${pct}%</span>
+        <span class="aj-log">${lastLine}</span>
+        <span class="aj-age${stalled ? " stall" : ""}">${ageTxt}</span>
       </div>
     </div>`;
   }).join("");
@@ -1076,12 +1239,23 @@ class H(BaseHTTPRequestHandler):
         elif self.path == "/jobs/start":
             jid = str(b.get("job_id", ""))
             ACTIVE_JOBS[jid] = {**b, "started_at": time.time(), "abort": False}
+            save_active_jobs()
             self.send_json({"ok": True})
         elif self.path == "/jobs/abort":
             jid = str(b.get("job_id", ""))
             if jid in ACTIVE_JOBS:
                 ACTIVE_JOBS[jid]["abort"] = True
                 ACTIVE_JOBS[jid]["aborted_at"] = time.time()
+            save_active_jobs()
+            self.send_json({"ok": True})
+        elif self.path == "/jobs/stage":
+            jid = str(b.get("job_id", ""))
+            if jid in ACTIVE_JOBS:
+                ACTIVE_JOBS[jid]["stage"] = str(b.get("stage", "coding"))
+                ACTIVE_JOBS[jid]["attempt"] = int(b.get("attempt", 1) or 1)
+                if b.get("label"):
+                    ACTIVE_JOBS[jid]["step"] = str(b.get("label"))
+                save_active_jobs()
             self.send_json({"ok": True})
         elif self.path == "/jobs/step":
             jid = str(b.get("job_id", ""))
@@ -1093,6 +1267,7 @@ class H(BaseHTTPRequestHandler):
                         ACTIVE_JOBS[jid]["pct"] = max(0, min(100, int(float(b.get("pct", 0)))))
                     except Exception:
                         pass
+            save_active_jobs()
             self.send_json({"ok": True})
         elif self.path == "/opencode/interrupt":
             sid = str(b.get("session_id", ""))
@@ -1111,12 +1286,14 @@ class H(BaseHTTPRequestHandler):
         elif self.path == "/jobs/dismiss":
             jid = str(b.get("job_id", ""))
             ACTIVE_JOBS.pop(jid, None)
+            save_active_jobs()
             self.send_json({"ok": True})
         elif self.path == "/jobs/finish":
             jid = str(b.get("job_id", ""))
             job = ACTIVE_JOBS.pop(jid, None) or {}
             dur = int(b.get("duration_sec") or max(0, int(time.time() - job.get("started_at", time.time()))))
             runs = load_runs(); runs.append({**b, "duration_sec": dur, "finished_at": int(time.time())}); save_runs(runs)
+            save_active_jobs()
             self.send_json({"ok": True})
         else: self.send_json({"error": "not found"}, 404)
     def log_message(self, *args): pass
