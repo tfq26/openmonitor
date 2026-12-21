@@ -312,12 +312,18 @@ def fetch_roadmap(jobs, oc_active, recent_runs):
     if now - _RM_CACHE["ts"] >= 60.0 or _RM_CACHE["repo"] != repo:
         issues = []
         try:
-            url = f"{base}/repos/{repo}/issues?state=all&type=issues&limit=100"
-            req = urllib.request.Request(url, headers={"Authorization": f"token {tok}", "User-Agent": "openmonitor"})
-            with urllib.request.urlopen(req, timeout=5) as r:
-                raw = json.loads(r.read())
-            if isinstance(raw, list):
-                issues = raw
+            page = 1
+            while page <= 10:
+                url = f"{base}/repos/{repo}/issues?state=all&type=issues&limit=50&page={page}"
+                req = urllib.request.Request(url, headers={"Authorization": f"token {tok}", "User-Agent": "openmonitor"})
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    raw = json.loads(r.read())
+                if not isinstance(raw, list) or not raw:
+                    break
+                issues.extend(raw)
+                if len(raw) < 50:
+                    break
+                page += 1
         except Exception:
             issues = _RM_CACHE["issues"]
         _RM_CACHE.update({"ts": now, "issues": issues, "enabled": True, "repo": repo})
