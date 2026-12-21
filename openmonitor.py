@@ -668,6 +668,24 @@ HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport"
   .aj-log{color:#71717a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:78%;font-size:12px}
   .aj-age{font-size:11.5px;color:#52525b;flex-shrink:0}
   .aj-age.stall{color:#fbbf24}
+
+  .tl-wrap{position:relative;padding:8px 0 40px 0}
+  .tl-spine{position:absolute;left:134px;top:0;bottom:0;width:2px;background:linear-gradient(to bottom,transparent 0%,#1f1f23 4%,#1f1f23 96%,transparent 100%);overflow:hidden}
+  .tl-beam{position:absolute;left:0;top:0;width:100%;height:0%;background:linear-gradient(to bottom,#4ade80,#a1a1aa,transparent);transition:height .12s linear}
+  .tl-item{display:flex;gap:36px;padding:0 0 40px 0;position:relative}
+  .tl-left{width:118px;flex-shrink:0;position:sticky;top:88px;align-self:flex-start;text-align:right;padding-top:4px}
+  .tl-title{font-size:15px;font-weight:500;color:#e4e4e7;line-height:1.2}
+  .tl-sub{font-size:12px;color:#52525b;margin-top:4px;font-variant-numeric:tabular-nums}
+  .tl-node{position:absolute;left:129px;top:8px;width:12px;height:12px;border-radius:999px;background:#0a0a0c;border:2px solid #3f3f46;z-index:2}
+  .tl-node.live{border-color:#4ade80;background:#4ade80;box-shadow:0 0 12px rgba(74,222,128,.55)}
+  .tl-node.done{border-color:#4ade80;background:#0a0a0c}
+  .tl-right{flex:1;min-width:0;display:flex;flex-direction:column;gap:8px}
+  @media (max-width:640px){
+    .tl-spine{left:10px}
+    .tl-node{left:5px}
+    .tl-item{flex-direction:column;gap:10px;padding-left:28px}
+    .tl-left{width:auto;position:static;text-align:left;padding-top:0}
+  }
 </style></head>
 <body>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
@@ -873,6 +891,22 @@ function cleanOcTitle(s){
   return escHtml(t);
 }
 
+function fmtTlDate(iso){
+  if(!iso) return "Earlier";
+  const d = new Date(iso);
+  if(isNaN(d.getTime())) return "Earlier";
+  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+function updateTlBeam(){
+  const wrap = document.getElementById("tl-wrap");
+  const beam = document.getElementById("tl-beam");
+  if(!wrap || !beam) return;
+  const r = wrap.getBoundingClientRect();
+  const vh = window.innerHeight || 800;
+  const pct = Math.max(0, Math.min(100, ((vh * 0.55 - r.top) / Math.max(1, r.height)) * 100));
+  beam.style.height = pct.toFixed(1) + "%";
+}
+window.addEventListener("scroll", updateTlBeam, { passive: true });
 function renderRoadmap(){
   const D = (typeof data !== "undefined" ? data : null);
   const sumEl = document.getElementById("rm-summary");
@@ -893,47 +927,73 @@ function renderRoadmap(){
   sumEl.innerHTML = `
     <div class="aj-track" style="height:4px"><div class="aj-fill" style="width:${pct}%"></div></div>
     <div style="display:flex;gap:16px;flex-wrap:wrap;font-size:12.5px;color:#71717a;font-variant-numeric:tabular-nums">
-      <span><span style="color:#4ade80">●</span> ${s.in_progress || 0} in progress</span>
+      <span><span style="color:#4ade80">●</span> ${s.in_progress || 0} active</span>
       <span><span style="color:#fbbf24">!</span> ${s.blocked || 0} blocked</span>
-      <span><span style="color:#a1a1aa">○</span> ${s.planned || 0} planned</span>
-      <span><span style="color:#52525b">✓</span> ${s.shipped || 0} shipped</span>
+      <span><span style="color:#a1a1aa">○</span> ${s.planned || 0} upcoming</span>
+      <span><span style="color:#52525b">✓</span> ${s.shipped || 0} closed</span>
     </div>`;
+
   const items = rm.items || [];
-  const sections = [
-    ["in_progress", "In Progress", 10],
-    ["blocked", "Blocked", 10],
-    ["planned", "Planned", 25],
-    ["shipped", "Shipped", 15],
-  ];
-  grpEl.innerHTML = sections.map(([key, title, cap]) => {
-    const list = items.filter(x => x.status === key).slice(0, cap);
-    if(!list.length) return "";
-    const rows = list.map(x => {
-      const icon = key === "in_progress"
-        ? `<span class="om-dot pulse" style="background:#4ade80;flex-shrink:0"></span>`
-        : key === "blocked"
-          ? `<span style="color:#fbbf24;font-size:12px;flex-shrink:0">!</span>`
-          : key === "shipped"
-            ? `<span style="color:#4ade80;font-size:12px;flex-shrink:0">✓</span>`
-            : `<span class="om-dot" style="background:#3f3f46;flex-shrink:0"></span>`;
-      const right = key === "in_progress"
-        ? `${escHtml(x.stage || "active")}${x.agent ? " · " + escHtml(x.agent) : ""}`
-        : key === "shipped"
-          ? `${x.sha ? escHtml(x.sha) : (x.agent ? escHtml(x.agent) : "shipped")}${x.duration_sec ? " · " + fmtElapsed(x.duration_sec) : ""}`
-          : (x.milestone ? escHtml(x.milestone) : "queued");
-      const href = x.url ? `href="${escHtml(x.url)}" target="_blank" rel="noopener"` : "";
-      const tag = x.url ? "a" : "div";
-      return `<${tag} ${href} style="text-decoration:none;background:#0a0a0c;border-radius:10px;padding:11px 16px;display:flex;justify-content:space-between;align-items:center;gap:12px">
-        <span style="display:flex;align-items:center;gap:10px;font-size:13.5px;color:${key==='shipped'?'#a1a1aa':'#e4e4e7'};min-width:0">
-          ${icon}
-          <span style="color:#71717a;flex-shrink:0">#${escHtml(x.id)}</span>
-          <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:460px">${escHtml(x.title)}</span>
-        </span>
-        <span style="font-size:12.5px;color:${key==='in_progress'?'#4ade80':'#52525b'};flex-shrink:0;font-variant-numeric:tabular-nums">${right}</span>
-      </${tag}>`;
-    }).join("");
-    return `<section class="task-sec" style="margin-top:22px"><h2 class="task-sec-h">${title}</h2><div style="display:flex;flex-direction:column;gap:8px">${rows}</div></section>`;
-  }).join("");
+  const activeAndOpen = items.filter(x => x.status !== "shipped").sort((a, b) => {
+    const rank = { in_progress: 0, blocked: 1, planned: 2 };
+    return (rank[a.status] ?? 9) - (rank[b.status] ?? 9) || Number(b.id) - Number(a.id);
+  });
+  const shipped = items.filter(x => x.status === "shipped").sort((a, b) => {
+    return String(b.updated_at || "").localeCompare(String(a.updated_at || "")) || Number(b.id) - Number(a.id);
+  });
+
+  const chapters = [];
+  if(activeAndOpen.length){
+    chapters.push({ title: "Now", sub: `${activeAndOpen.length} open`, node: activeAndOpen.some(x => x.status === "in_progress") ? "live" : "", list: activeAndOpen });
+  }
+  const byDate = new Map();
+  for(const x of shipped){
+    const lbl = fmtTlDate(x.updated_at);
+    if(!byDate.has(lbl)) byDate.set(lbl, []);
+    byDate.get(lbl).push(x);
+  }
+  for(const [lbl, list] of byDate.entries()){
+    chapters.push({ title: lbl, sub: `${list.length} closed`, node: "done", list });
+  }
+
+  const rowHtml = (x) => {
+    const icon = x.status === "in_progress"
+      ? `<span class="om-dot pulse" style="background:#4ade80;flex-shrink:0"></span>`
+      : x.status === "blocked"
+        ? `<span style="color:#fbbf24;font-size:12px;flex-shrink:0">!</span>`
+        : x.status === "shipped"
+          ? `<span style="color:#4ade80;font-size:12px;flex-shrink:0">✓</span>`
+          : `<span class="om-dot" style="background:#3f3f46;flex-shrink:0"></span>`;
+    const right = x.status === "in_progress"
+      ? `${escHtml(x.stage || "active")}${x.agent ? " · " + escHtml(x.agent) : ""}`
+      : x.status === "shipped"
+        ? `${x.sha ? escHtml(x.sha) : (x.agent ? escHtml(x.agent) : "closed")}${x.duration_sec ? " · " + fmtElapsed(x.duration_sec) : ""}`
+        : (x.milestone ? escHtml(x.milestone) : "upcoming");
+    const href = x.url ? `href="${escHtml(x.url)}" target="_blank" rel="noopener"` : "";
+    const tag = x.url ? "a" : "div";
+    return `<${tag} ${href} style="text-decoration:none;background:#0a0a0c;border-radius:10px;padding:11px 15px;display:flex;justify-content:space-between;align-items:center;gap:12px">
+      <span style="display:flex;align-items:center;gap:10px;font-size:13.5px;color:${x.status==='shipped'?'#a1a1aa':'#e4e4e7'};min-width:0">
+        ${icon}
+        <span style="color:#71717a;flex-shrink:0">#${escHtml(x.id)}</span>
+        <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:420px">${escHtml(x.title)}</span>
+      </span>
+      <span style="font-size:12px;color:${x.status==='in_progress'?'#4ade80':'#52525b'};flex-shrink:0;font-variant-numeric:tabular-nums">${right}</span>
+    </${tag}>`;
+  };
+
+  grpEl.innerHTML = `<div id="tl-wrap" class="tl-wrap">
+    <div class="tl-spine"><div id="tl-beam" class="tl-beam"></div></div>
+    ${chapters.map(c => `
+      <div class="tl-item">
+        <div class="tl-left">
+          <div class="tl-title">${escHtml(c.title)}</div>
+          <div class="tl-sub">${escHtml(c.sub)}</div>
+        </div>
+        <span class="tl-node ${c.node}"></span>
+        <div class="tl-right">${c.list.map(rowHtml).join("")}</div>
+      </div>`).join("")}
+  </div>`;
+  requestAnimationFrame(updateTlBeam);
 }
 
 function renderOpenCodeSection(){
