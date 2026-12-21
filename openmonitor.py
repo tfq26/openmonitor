@@ -411,6 +411,22 @@ HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport"
   .t-fill.ind{width:38%;position:absolute;animation:omSlide 1.6s ease-in-out infinite}
   @keyframes omSlide{0%{left:-38%}100%{left:100%}}
   .t-empty{font-size:13px;color:#52525b;padding:8px 0}
+
+  .aj-card{background:#0a0a0c;border-radius:12px;padding:16px 18px;display:flex;flex-direction:column;gap:11px;margin-bottom:10px}
+  .aj-top{display:flex;justify-content:space-between;align-items:center;gap:14px}
+  .aj-left{display:flex;align-items:center;gap:10px;min-width:0;font-size:14px}
+  .aj-issue{color:#fafafa;font-weight:500;flex-shrink:0}
+  .aj-slug{color:#d4d4d8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .aj-right{display:flex;align-items:center;gap:12px;flex-shrink:0;font-size:12.5px;color:#71717a;font-variant-numeric:tabular-nums}
+  .aj-track{height:3px;width:100%;background:#18181b;border-radius:999px;overflow:hidden;position:relative}
+  .aj-fill{height:100%;background:#4ade80;border-radius:999px;transition:width .4s ease}
+  .aj-fill.warn{background:#fbbf24}
+  .aj-fill.bad{background:#f87171}
+  .aj-foot{display:flex;justify-content:space-between;align-items:center;font-size:12px;color:#71717a;font-variant-numeric:tabular-nums}
+  .aj-step{color:#a1a1aa}
+  .aj-btn{background:transparent;border:1px solid #27272a;color:#a1a1aa;font:inherit;font-size:12px;padding:4px 10px;border-radius:7px;cursor:pointer;transition:color .15s,border-color .15s,background .15s}
+  .aj-btn:hover{color:#fafafa;border-color:#52525b;background:#18181b}
+  .aj-btn.danger:hover{color:#fca5a5;border-color:#7f1d1d;background:rgba(127,29,29,.2)}
 </style></head>
 <body>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
@@ -739,6 +755,43 @@ function renderTasksView(){
   }
 }
 
+function renderActiveJobsCards(D){
+  const el = document.getElementById("jobs");
+  if(!el || !D) return;
+  const jobs = D.jobs || [];
+  if(!jobs.length){
+    el.innerHTML = `<div style="color:#52525b;font-size:13px;padding:4px 2px">No active tasks — idle</div>`;
+    return;
+  }
+  el.innerHTML = jobs.map(j => {
+    const pct = Math.max(0, Math.min(100, Number(j.pct != null ? j.pct : 15)));
+    const cls = j.abort ? "bad" : (j.stuck ? "warn" : "");
+    const step = j.abort ? "Stopping..." : (j.step || "Running");
+    const dotCol = j.abort ? "#f87171" : (j.stuck ? "#fbbf24" : "#4ade80");
+    const btn = j.abort
+      ? `<button class="aj-btn" onclick="dismissJob('${escHtml(j.job_id)}')">Dismiss</button>`
+      : `<button class="aj-btn danger" onclick="stopJob('${escHtml(j.job_id)}')">Stop</button>`;
+    return `<div class="aj-card">
+      <div class="aj-top">
+        <div class="aj-left">
+          <span class="om-dot${j.abort ? "" : " pulse"}" style="background:${dotCol};flex-shrink:0"></span>
+          <span class="aj-issue">#${escHtml(j.issue_id || "?")}</span>
+          <span class="aj-slug">${escHtml(j.slug || j.job_id)}</span>
+        </div>
+        <div class="aj-right">
+          <span>${escHtml(j.agent || "agent")} · ${fmtElapsed(j.elapsed || 0)}</span>
+          ${btn}
+        </div>
+      </div>
+      <div class="aj-track"><div class="aj-fill ${cls}" style="width:${pct}%"></div></div>
+      <div class="aj-foot">
+        <span class="aj-step">${escHtml(step)}</span>
+        <span>${pct}%</span>
+      </div>
+    </div>`;
+  }).join("");
+}
+
 function renderJobsAndCtrl(){
   document.querySelectorAll(".cbtn").forEach(b => b.classList.toggle("active", b.dataset.mode === data.effective_mode));
   const m = data.effective_mode || "auto";
@@ -773,6 +826,9 @@ function renderJobsAndCtrl(){
   }).join("") : `<div class="run-empty">No recent runs yet</div>`;
 
   renderTasksView();
+  renderOpenCodeSection();
+
+  renderActiveJobsCards(data);
   renderOpenCodeSection();
 }
 
