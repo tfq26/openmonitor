@@ -599,7 +599,7 @@ function escHtml(s){ return String(s || "").replace(/[&<>"']/g, c => ({"&":"&amp
 function cleanOcTitle(s){
   let t = String(s.title || s.id || "");
   if(s.issue_id){
-    t = t.replace(new RegExp("^Issue\\s*#" + s.issue_id + "\\s*[:\-]?\\s*", "i"), "");
+    t = t.replace(new RegExp("^Issue\\s*#" + s.issue_id + "\\s*[:-]?\\s*", "i"), "");
     return `#${escHtml(s.issue_id)} · ${escHtml(t || s.title)}`;
   }
   return escHtml(t);
