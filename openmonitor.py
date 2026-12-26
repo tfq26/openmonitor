@@ -378,6 +378,282 @@ def enrich_jobs_with_logs(jobs):
             j["stage"] = "coding"
     return out
 
+_OC_CACHE = {"ts": 0.0, "active": [], "recent": []}
+
+def _parse_issue_num(title):
+    import re as _re
+    m = _re.search(r"#(\d+)", title or "")
+    return m.group(1) if m else ""
+
+def fetch_opencode_sessions():
+    import subprocess
+    now = time.time()
+    if now - _OC_CACHE["ts"] < 5.0:
+        return _OC_CACHE["active"], _OC_CACHE["recent"]
+    active, recent = [], []
+    try:
+        oc_bin = str(Path.home() / ".local/bin/opencode")
+        if not Path(oc_bin).exists():
+            oc_bin = "opencode"
+        act_raw = subprocess.check_output(
+            [oc_bin, "api", "GET", "/api/session/active"],
+            timeout=3, stderr=subprocess.DEVNULL
+        ).decode("utf-8", "ignore")
+        act_data = json.loads(act_raw).get("data", {})
+        active_ids = set(act_data.keys()) if isinstance(act_data, dict) else set()
+
+        ses_raw = subprocess.check_output(
+            [oc_bin, "api", "GET", "/api/session"],
+            timeout=4, stderr=subprocess.DEVNULL
+        ).decode("utf-8", "ignore")
+        ses_data = json.loads(ses_raw)
+        items = ses_data if isinstance(ses_data, list) else ses_data.get("sessions", ses_data.get("data", []))
+        now_ms = now * 1000.0
+        for s in items[:15]:
+            if not isinstance(s, dict):
+                continue
+            t = s.get("time") or {}
+            busy = float(t.get("busy") or 0)
+            idle = float(t.get("idle") or 0)
+            sid = str(s.get("id") or "")
+            is_active = (sid in active_ids) or (busy > 0 and busy > idle)
+            title = str(s.get("title") or sid)
+            cost = float(s.get("cost") or 0.0)
+            elapsed = max(0, int((now_ms - busy) / 1000.0)) if is_active and busy > 0 else 0
+            dur = max(0, int((idle - busy) / 1000.0)) if (busy > 0 and idle >= busy) else elapsed
+            entry = {
+                "id": sid,
+                "title": title,
+                "issue_id": _parse_issue_num(title),
+                "agent": str(s.get("agent") or "opencode"),
+                "model": str((s.get("model") or {}).get("id") or ""),
+                "cost": round(cost, 4),
+                "outcome": "running" if is_active else str(s.get("outcome") or "idle"),
+                "active": is_active,
+                "elapsed": elapsed,
+                "duration_sec": dur,
+                "updated_ms": int(t.get("updated") or 0),
+                "directory": str((s.get("location") or {}).get("directory") or ""),
+            }
+            if is_active:
+                active.append(entry)
+            recent.append(entry)
+    except Exception:
+        pass
+    _OC_CACHE.update({"ts": now, "active": active, "recent": recent[:8]})
+    return active, recent[:8]
+
+
+STAGE_ORDER = ["init", "coding", "format", "qa", "visual_qa", "merge"]
+
+def _infer_stage_from_log(text, fallback="coding"):
+    t = text.lower()
+    if "attempt_locked_merge" in t or "squash-merge" in t or "pushed to origin" in t or "pushing to" in t:
+        return "merge"
+    if "stage 3" in t or "visual qa" in t or "snap.sh" in t or "analyze-gameplay" in t:
+        return "visual_qa"
+    if "running " in t and "qa.sh" in t or "all tests passed" in t or "stage 1" in t or "stage 2" in t:
+        return "qa"
+    if "auto-format" in t or "fmt.sh" in t:
+        return "format"
+    if "codex exec" in t or "opencode run" in t or "attempt 1" in t or "attempt 2" in t or "attempt 3" in t:
+        return "coding"
+    return fallback
+
+def _tail_log_info(log_path):
+    try:
+        lp = Path(log_path)
+        if not lp.exists():
+            return None, None, None
+        st = lp.stat()
+        age = max(0, int(time.time() - st.st_mtime))
+        size = st.st_size
+        with lp.open("rb") as f:
+            if size > 12000:
+                f.seek(size - 12000)
+            chunk = f.read().decode("utf-8", "ignore")
+        lines = [ln.strip() for ln in chunk.splitlines() if ln.strip() and not ln.strip().startswith("===")]
+        last_line = lines[-1][:140] if lines else ""
+        stage = _infer_stage_from_log(chunk)
+        return stage, last_line, age
+    except Exception:
+        return None, None, None
+
+def _find_latest_ship_log(issue_id):
+    if not issue_id:
+        return None
+    log_dir = Path.home() / "Projects/Ahamkara/logs"
+    if not log_dir.exists():
+        return None
+    matches = sorted(log_dir.glob(f"ship-{issue_id}-*.log"), key=lambda x: x.stat().st_mtime, reverse=True)
+    return str(matches[0]) if matches else None
+
+def _discover_live_ship_jobs(existing):
+    import subprocess
+    found = []
+    seen = {str(j.get("issue_id", "")) for j in existing}
+    try:
+        out = subprocess.check_output(["pgrep", "-af", "ship-wave\\.sh|ship\\.sh"], timeout=2, stderr=subprocess.DEVNULL).decode("utf-8", "ignore")
+        for ln in out.splitlines():
+            m = re.search(r"ship-wave\.sh\s+(\d+):([A-Za-z0-9_-]+)", ln)
+            if not m:
+                m = re.search(r"ship\.sh\s+(\d+)\s+([A-Za-z0-9_-]+)", ln)
+            if not m:
+                continue
+            iid, agent = m.group(1), m.group(2)
+            if iid in seen:
+                continue
+            seen.add(iid)
+            lp = _find_latest_ship_log(iid)
+            slug = f"issue-{iid}"
+            elapsed = 0
+            if lp:
+                pm = re.search(rf"ship-{iid}-(.+?)-\d{{8}}T", Path(lp).name)
+                if pm:
+                    slug = pm.group(1)
+                try:
+                    elapsed = max(0, int(time.time() - Path(lp).stat().st_ctime))
+                except Exception:
+                    elapsed = 0
+            found.append({
+                "job_id": f"auto-{iid}",
+                "issue_id": iid,
+                "slug": slug,
+                "agent": agent,
+                "stage": "coding",
+                "attempt": 1,
+                "elapsed": elapsed,
+                "log_file": lp,
+                "abort": False,
+                "auto": True,
+            })
+    except Exception:
+        pass
+    return found
+
+def enrich_jobs_with_logs(jobs):
+    out = list(jobs) + _discover_live_ship_jobs(jobs)
+    for j in out:
+        lp = j.get("log_file") or _find_latest_ship_log(str(j.get("issue_id", "")))
+        if lp:
+            j["log_file"] = lp
+            inferred, last_line, age = _tail_log_info(lp)
+            if inferred and (not j.get("stage") or j.get("auto") or STAGE_ORDER.index(inferred) >= STAGE_ORDER.index(j["stage"]) if j.get("stage") in STAGE_ORDER else True):
+                j["stage"] = inferred
+            if last_line is not None:
+                j["last_line"] = last_line
+            if age is not None:
+                j["log_age_sec"] = age
+                j["stalled"] = age > 180
+        if not j.get("stage"):
+            j["stage"] = "coding"
+    return out
+
+
+_RM_CACHE = {"ts": 0.0, "issues": [], "enabled": False, "repo": ""}
+
+def _load_om_env():
+    env = dict(os.environ)
+    ef = Path.home() / ".config/openmonitor/env"
+    if ef.exists():
+        for raw in ef.read_text().splitlines():
+            ln = raw.strip()
+            if not ln or ln.startswith("#") or "=" not in ln:
+                continue
+            k, v = ln.split("=", 1)
+            env.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+    return env
+
+def fetch_roadmap(jobs, oc_active, recent_runs):
+    now = time.time()
+    env = _load_om_env()
+    base = (env.get("FORGEJO_API_BASE") or "").rstrip("/")
+    repo = env.get("FORGEJO_REPO") or ""
+    tok = env.get("FORGEJO_TOKEN") or env.get("FORGEJO_API_TOKEN") or ""
+    if not base or not repo or not tok:
+        return {"enabled": False, "repo": repo, "summary": {}, "items": []}
+
+    if now - _RM_CACHE["ts"] >= 60.0 or _RM_CACHE["repo"] != repo:
+        issues = []
+        try:
+            page = 1
+            while page <= 10:
+                url = f"{base}/repos/{repo}/issues?state=all&type=issues&limit=50&page={page}"
+                req = urllib.request.Request(url, headers={"Authorization": f"token {tok}", "User-Agent": "openmonitor"})
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    raw = json.loads(r.read())
+                if not isinstance(raw, list) or not raw:
+                    break
+                issues.extend(raw)
+                if len(raw) < 50:
+                    break
+                page += 1
+        except Exception:
+            issues = _RM_CACHE["issues"]
+        _RM_CACHE.update({"ts": now, "issues": issues, "enabled": True, "repo": repo})
+
+    live_by_id = {}
+    for j in jobs or []:
+        iid = str(j.get("issue_id") or "")
+        if iid:
+            live_by_id[iid] = {"source": "build", "stage": j.get("stage") or "coding", "agent": j.get("agent") or "", "elapsed": int(j.get("elapsed") or 0)}
+    for s in oc_active or []:
+        iid = str(s.get("issue_id") or "")
+        if iid and iid not in live_by_id:
+            live_by_id[iid] = {"source": "opencode", "stage": "active", "agent": s.get("agent") or "", "elapsed": int(s.get("elapsed") or 0)}
+
+    run_by_id = {}
+    for r in recent_runs or []:
+        iid = str(r.get("issue_id") or "")
+        if iid and iid not in run_by_id:
+            run_by_id[iid] = r
+
+    items = []
+    counts = {"in_progress": 0, "blocked": 0, "planned": 0, "shipped": 0}
+    for iss in _RM_CACHE["issues"]:
+        if not isinstance(iss, dict):
+            continue
+        num = str(iss.get("number") or "")
+        if not num:
+            continue
+        labels = [str(lb.get("name") or "").lower() for lb in (iss.get("labels") or []) if isinstance(lb, dict)]
+        is_closed = str(iss.get("state") or "") == "closed"
+        live = live_by_id.get(num)
+        run = run_by_id.get(num)
+        if live and not is_closed:
+            status = "in_progress"
+        elif is_closed:
+            status = "shipped"
+        elif any(k in lb for lb in labels for k in ("blocked", "needs-review", "escalated")):
+            status = "blocked"
+        else:
+            status = "planned"
+        counts[status] += 1
+        ms = iss.get("milestone")
+        items.append({
+            "id": num,
+            "title": str(iss.get("title") or f"Issue #{num}"),
+            "url": str(iss.get("html_url") or ""),
+            "status": status,
+            "milestone": str(ms.get("title") or "") if isinstance(ms, dict) else "",
+            "labels": labels[:3],
+            "stage": live["stage"] if live else "",
+            "agent": (live["agent"] if live else (str(run.get("agent") or "") if run else "")),
+            "sha": str(run.get("commit_sha") or "") if run else "",
+            "duration_sec": int(run.get("duration_sec") or 0) if run else 0,
+            "updated_at": str(iss.get("updated_at") or ""),
+        })
+
+    total = len(items)
+    pct = round((counts["shipped"] / total) * 100) if total else 0
+    return {
+        "enabled": True,
+        "repo": repo,
+        "summary": {**counts, "total": total, "pct": pct},
+        "items": items,
+    }
+
+
 def get_json(url, bearer):
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {bearer}"})
     with urllib.request.urlopen(req, timeout=8) as r:
