@@ -54,14 +54,81 @@ def load_runs(): return load_json(RUNS_FILE, [])
 def save_runs(r): save_json(RUNS_FILE, r[-500:])
 
 
+def _live_issue_ids():
+    import subprocess
+    ids = set()
+    try:
+        out = subprocess.check_output(
+            ["pgrep", "-af", r"ship-wave\.sh|ship\.sh"],
+            timeout=2, stderr=subprocess.DEVNULL
+        ).decode("utf-8", "ignore")
+        for ln in out.splitlines():
+            for pat in (r"ship-wave\.sh\s+(\d+):", r"ship\.sh\s+(\d+)\b"):
+                m = re.search(pat, ln)
+                if m:
+                    ids.add(m.group(1))
+    except Exception:
+        pass
+    return ids
+
+def _pid_alive(pid):
+    try:
+        if not pid:
+            return False
+        os.kill(int(pid), 0)
+        return True
+    except Exception:
+        return False
+
+def _stage_from_step(step_text):
+    s = str(step_text or "").lower()
+    if "merge" in s or "push" in s:
+        return "merge"
+    if "visual" in s or "stage 3" in s or "snap" in s:
+        return "visual_qa"
+    if "qa" in s or "test" in s:
+        return "qa"
+    if "format" in s or "fmt" in s:
+        return "format"
+    if "cod" in s or "attempt" in s:
+        return "coding"
+    if "init" in s or "worktree" in s:
+        return "init"
+    return ""
+
 def prune_jobs(now):
     changed = False
-    for jid in list(ACTIVE_JOBS.keys()):
-        j = ACTIVE_JOBS[jid]
-        if j.get("abort") and (now - j.get("aborted_at", now)) > 30:
+    live_ids = _live_issue_ids()
+    # Deduplicate by issue_id, keeping the newest entry
+    by_issue = {}
+    for jid, j in list(ACTIVE_JOBS.items()):
+        iid = str(j.get("issue_id") or "")
+        if not iid:
+            continue
+        prev = by_issue.get(iid)
+        if prev is None or float(j.get("started_at", 0)) >= float(prev[1].get("started_at", 0)):
+            if prev is not None:
+                ACTIVE_JOBS.pop(prev[0], None)
+                changed = True
+            by_issue[iid] = (jid, j)
+        else:
             ACTIVE_JOBS.pop(jid, None)
             changed = True
-        elif (now - j.get("started_at", now)) > 7200:
+
+    for jid in list(ACTIVE_JOBS.keys()):
+        j = ACTIVE_JOBS[jid]
+        age = now - float(j.get("started_at", now))
+        iid = str(j.get("issue_id") or "")
+        pid = j.get("pid")
+        is_aborted = j.get("abort") and (now - float(j.get("aborted_at", now))) > 15
+        is_too_old = age > 7200
+        # Evict ghost jobs once PID is dead (or no matching ship process after 30s)
+        is_dead = False
+        if pid and not _pid_alive(pid):
+            is_dead = True
+        elif age > 30 and iid and iid not in live_ids:
+            is_dead = True
+        if is_aborted or is_too_old or is_dead:
             ACTIVE_JOBS.pop(jid, None)
             changed = True
     if changed:
@@ -182,38 +249,48 @@ def fetch_opencode_sessions():
 
 STAGE_ORDER = ["init", "coding", "format", "qa", "visual_qa", "merge"]
 
-def _infer_stage_from_log(text, fallback="coding"):
+def _infer_stage_from_log(text, fallback=""):
     t = text.lower()
-    if "attempt_locked_merge" in t or "squash-merge" in t or "pushed to origin" in t or "pushing to" in t:
-        return "merge"
-    if "stage 3" in t or "visual qa" in t or "snap.sh" in t or "analyze-gameplay" in t:
-        return "visual_qa"
-    if "running " in t and "qa.sh" in t or "all tests passed" in t or "stage 1" in t or "stage 2" in t:
-        return "qa"
-    if "auto-format" in t or "fmt.sh" in t:
-        return "format"
-    if "codex exec" in t or "opencode run" in t or "attempt 1" in t or "attempt 2" in t or "attempt 3" in t:
-        return "coding"
-    return fallback
+    markers = [
+        ("merge", ["attempt_locked_merge", "squash-merge", "pushed to origin", "pushing to"]),
+        ("visual_qa", ["stage 3", "visual qa", "snap.sh", "analyze-gameplay"]),
+        ("qa", ["running ", "qa.sh", "all tests passed", "stage 1", "stage 2"]),
+        ("format", ["auto-format", "fmt.sh"]),
+        ("coding", ["codex exec", "opencode run", "attempt 1", "attempt 2", "attempt 3"]),
+        ("init", ["worktree", "creating worktree"]),
+    ]
+    best_pos, best_stage = -1, fallback
+    for stage, keys in markers:
+        for k in keys:
+            pos = t.rfind(k)
+            if pos > best_pos:
+                best_pos = pos
+                best_stage = stage
+    return best_stage
+
+def _infer_attempt_from_text(text):
+    hits = re.findall(r"attempt\s+(\d+)\s*(?:/|\))", str(text or ""), re.I)
+    return int(hits[-1]) if hits else 0
 
 def _tail_log_info(log_path):
     try:
         lp = Path(log_path)
         if not lp.exists():
-            return None, None, None
+            return None, None, None, 0
         st = lp.stat()
         age = max(0, int(time.time() - st.st_mtime))
         size = st.st_size
         with lp.open("rb") as f:
-            if size > 12000:
-                f.seek(size - 12000)
+            if size > 16000:
+                f.seek(size - 16000)
             chunk = f.read().decode("utf-8", "ignore")
         lines = [ln.strip() for ln in chunk.splitlines() if ln.strip() and not ln.strip().startswith("===")]
         last_line = lines[-1][:140] if lines else ""
-        stage = _infer_stage_from_log(chunk)
-        return stage, last_line, age
+        stage = _infer_stage_from_log(chunk, fallback="")
+        att = _infer_attempt_from_text(chunk)
+        return stage, last_line, age, att
     except Exception:
-        return None, None, None
+        return None, None, None, 0
 
 def _find_latest_ship_log(issue_id):
     if not issue_id:
@@ -221,8 +298,11 @@ def _find_latest_ship_log(issue_id):
     log_dir = Path.home() / "Projects/Ahamkara/logs"
     if not log_dir.exists():
         return None
-    matches = sorted(log_dir.glob(f"ship-{issue_id}-*.log"), key=lambda x: x.stat().st_mtime, reverse=True)
-    return str(matches[0]) if matches else None
+    cands = list(log_dir.glob(f"ship-{issue_id}-*.log")) + list(log_dir.glob(f"qa-{issue_id}-*.log"))
+    if not cands:
+        return None
+    cands.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+    return str(cands[0])
 
 def _discover_live_ship_jobs(existing):
     import subprocess
@@ -244,7 +324,7 @@ def _discover_live_ship_jobs(existing):
             slug = f"issue-{iid}"
             elapsed = 0
             if lp:
-                pm = re.search(rf"ship-{iid}-(.+?)-\d{{8}}T", Path(lp).name)
+                pm = re.search(rf"(?:ship|qa)-{iid}-(.+?)-\d{{8}}T", Path(lp).name)
                 if pm:
                     slug = pm.group(1)
                 try:
@@ -270,124 +350,33 @@ def _discover_live_ship_jobs(existing):
 def enrich_jobs_with_logs(jobs):
     out = list(jobs) + _discover_live_ship_jobs(jobs)
     for j in out:
-        lp = j.get("log_file") or _find_latest_ship_log(str(j.get("issue_id", "")))
+        # Derive stage from explicit step label if stage is missing
+        if not j.get("stage"):
+            derived = _stage_from_step(j.get("step", ""))
+            if derived:
+                j["stage"] = derived
+        lp = _find_latest_ship_log(str(j.get("issue_id", ""))) or j.get("log_file")
         if lp:
             j["log_file"] = lp
-            inferred, last_line, age = _tail_log_info(lp)
-            if inferred and (not j.get("stage") or j.get("auto") or STAGE_ORDER.index(inferred) >= STAGE_ORDER.index(j["stage"]) if j.get("stage") in STAGE_ORDER else True):
+            inferred, last_line, age, att = _tail_log_info(lp)
+            # Only trust log-inferred stage if log is fresh (updated since job started)
+            started = float(j.get("started_at") or 0)
+            try:
+                log_mtime = Path(lp).stat().st_mtime
+            except Exception:
+                log_mtime = 0
+            if inferred and (j.get("auto") or log_mtime >= started - 5):
                 j["stage"] = inferred
-            if last_line is not None:
+            if last_line is not None and (j.get("auto") or log_mtime >= started - 5):
                 j["last_line"] = last_line
             if age is not None:
                 j["log_age_sec"] = age
                 j["stalled"] = age > 180
+            if att > int(j.get("attempt") or 0):
+                j["attempt"] = att
         if not j.get("stage"):
             j["stage"] = "coding"
     return out
-
-
-_RM_CACHE = {"ts": 0.0, "issues": [], "enabled": False, "repo": ""}
-
-def _load_om_env():
-    env = dict(os.environ)
-    ef = Path.home() / ".config/openmonitor/env"
-    if ef.exists():
-        for raw in ef.read_text().splitlines():
-            ln = raw.strip()
-            if not ln or ln.startswith("#") or "=" not in ln:
-                continue
-            k, v = ln.split("=", 1)
-            env.setdefault(k.strip(), v.strip().strip('"').strip("'"))
-    return env
-
-def fetch_roadmap(jobs, oc_active, recent_runs):
-    now = time.time()
-    env = _load_om_env()
-    base = (env.get("FORGEJO_API_BASE") or "").rstrip("/")
-    repo = env.get("FORGEJO_REPO") or ""
-    tok = env.get("FORGEJO_TOKEN") or env.get("FORGEJO_API_TOKEN") or ""
-    if not base or not repo or not tok:
-        return {"enabled": False, "repo": repo, "summary": {}, "items": []}
-
-    if now - _RM_CACHE["ts"] >= 60.0 or _RM_CACHE["repo"] != repo:
-        issues = []
-        try:
-            page = 1
-            while page <= 10:
-                url = f"{base}/repos/{repo}/issues?state=all&type=issues&limit=50&page={page}"
-                req = urllib.request.Request(url, headers={"Authorization": f"token {tok}", "User-Agent": "openmonitor"})
-                with urllib.request.urlopen(req, timeout=5) as r:
-                    raw = json.loads(r.read())
-                if not isinstance(raw, list) or not raw:
-                    break
-                issues.extend(raw)
-                if len(raw) < 50:
-                    break
-                page += 1
-        except Exception:
-            issues = _RM_CACHE["issues"]
-        _RM_CACHE.update({"ts": now, "issues": issues, "enabled": True, "repo": repo})
-
-    live_by_id = {}
-    for j in jobs or []:
-        iid = str(j.get("issue_id") or "")
-        if iid:
-            live_by_id[iid] = {"source": "build", "stage": j.get("stage") or "coding", "agent": j.get("agent") or "", "elapsed": int(j.get("elapsed") or 0)}
-    for s in oc_active or []:
-        iid = str(s.get("issue_id") or "")
-        if iid and iid not in live_by_id:
-            live_by_id[iid] = {"source": "opencode", "stage": "active", "agent": s.get("agent") or "", "elapsed": int(s.get("elapsed") or 0)}
-
-    run_by_id = {}
-    for r in recent_runs or []:
-        iid = str(r.get("issue_id") or "")
-        if iid and iid not in run_by_id:
-            run_by_id[iid] = r
-
-    items = []
-    counts = {"in_progress": 0, "blocked": 0, "planned": 0, "shipped": 0}
-    for iss in _RM_CACHE["issues"]:
-        if not isinstance(iss, dict):
-            continue
-        num = str(iss.get("number") or "")
-        if not num:
-            continue
-        labels = [str(lb.get("name") or "").lower() for lb in (iss.get("labels") or []) if isinstance(lb, dict)]
-        is_closed = str(iss.get("state") or "") == "closed"
-        live = live_by_id.get(num)
-        run = run_by_id.get(num)
-        if live and not is_closed:
-            status = "in_progress"
-        elif is_closed:
-            status = "shipped"
-        elif any(k in lb for lb in labels for k in ("blocked", "needs-review", "escalated")):
-            status = "blocked"
-        else:
-            status = "planned"
-        counts[status] += 1
-        ms = iss.get("milestone")
-        items.append({
-            "id": num,
-            "title": str(iss.get("title") or f"Issue #{num}"),
-            "url": str(iss.get("html_url") or ""),
-            "status": status,
-            "milestone": str(ms.get("title") or "") if isinstance(ms, dict) else "",
-            "labels": labels[:3],
-            "stage": live["stage"] if live else "",
-            "agent": (live["agent"] if live else (str(run.get("agent") or "") if run else "")),
-            "sha": str(run.get("commit_sha") or "") if run else "",
-            "duration_sec": int(run.get("duration_sec") or 0) if run else 0,
-            "updated_at": str(iss.get("updated_at") or ""),
-        })
-
-    total = len(items)
-    pct = round((counts["shipped"] / total) * 100) if total else 0
-    return {
-        "enabled": True,
-        "repo": repo,
-        "summary": {**counts, "total": total, "pct": pct},
-        "items": items,
-    }
 
 def get_json(url, bearer):
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {bearer}"})
@@ -526,7 +515,7 @@ def fetch_spend():
     return {
         "day": day, "week": week, "month": month, "rem": rem, "acct_credits": acct_credits,
         "models": models, "daily": daily_series, "hourly_today": get_hourly_today(),
-        "day_date": day_target if MGMT else "", "has_mgmt": bool(MGMT), "err": err,
+        "day_date": day_target if MGMT else "", "has_mgmt": bool(MGMT), "er": err,
         "mode": ctrl.get("mode", "auto"), "effective_mode": eff_mode, "daily_cap": cap,
         "jobs": jobs, "recent_runs": load_runs()[::-1][:12],
         "agent_stats": agent_stats,
@@ -724,7 +713,7 @@ HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport"
       <button class="cbtn codex" data-mode="codex-only"><svg viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>Codex Only</button>
       <button class="cbtn paused" data-mode="paused"><svg viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>Paused</button>
     </div>
-    <div id="err" class="err"></div>
+    <div id="er" class="er"></div>
     <a class="scroll-cue" onclick="document.getElementById('chart-stage').scrollIntoView()">↓ Spend Trend</a>
   </section>
 
@@ -1436,8 +1425,8 @@ async function refresh(){
     const r = await fetch("/api", {cache:"no-store"});
     data = await r.json();
     updateHero(); renderJobsAndCtrl(); renderChart(); renderTable();
-    document.getElementById("err").textContent = data.err || "";
-  }catch(e){ document.getElementById("err").textContent = e.message; }
+    document.getElementById("er").textContent = data.err || "";
+  }catch(e){ document.getElementById("er").textContent = e.message; }
 }
 
 document.querySelectorAll(".vbtn").forEach(btn => btn.addEventListener("click", () => {
@@ -1481,6 +1470,10 @@ class H(BaseHTTPRequestHandler):
             save_ctrl(c); self.send_json(c)
         elif self.path == "/jobs/start":
             jid = str(b.get("job_id", ""))
+            _iid = str(b.get("issue_id", ""))
+            if _iid:
+                for _old_jid in [k for k, v in list(ACTIVE_JOBS.items()) if str(v.get("issue_id", "")) == _iid and k != jid]:
+                    ACTIVE_JOBS.pop(_old_jid, None)
             ACTIVE_JOBS[jid] = {**b, "started_at": time.time(), "abort": False}
             save_active_jobs()
             self.send_json({"ok": True})
