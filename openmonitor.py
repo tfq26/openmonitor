@@ -957,6 +957,50 @@ HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport"
     .tl-item{flex-direction:column;gap:10px;padding-left:28px}
     .tl-left{width:auto;position:static;text-align:left;padding-top:0}
   }
+
+  /* om-mobile-nav */
+  @media (max-width: 680px){
+    body{
+      padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px)) !important;
+      overflow-x: hidden;
+    }
+    header, .topbar, .top-bar{
+      display: flex !important;
+      justify-content: space-between !important;
+      align-items: center !important;
+      padding: 12px 16px !important;
+      gap: 12px !important;
+    }
+    .vswitch, .view-switch, .view-tabs, .vtabs{
+      position: fixed !important;
+      left: 50% !important;
+      bottom: calc(16px + env(safe-area-inset-bottom, 0px)) !important;
+      transform: translateX(-50%) !important;
+      z-index: 60 !important;
+      background: rgba(18, 18, 20, 0.88) !important;
+      -webkit-backdrop-filter: blur(20px) saturate(160%);
+      backdrop-filter: blur(20px) saturate(160%);
+      border: 1px solid rgba(255, 255, 255, 0.09) !important;
+      border-radius: 999px !important;
+      padding: 5px !important;
+      gap: 2px !important;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65) !important;
+      width: auto !important;
+      max-width: calc(100vw - 28px) !important;
+      white-space: nowrap !important;
+    }
+    .vswitch .vbtn, .view-switch .vbtn, .view-tabs .vbtn, .vtabs .vbtn{
+      padding: 8px 16px !important;
+      font-size: 13.5px !important;
+      border-radius: 999px !important;
+    }
+    .aj-right{
+      flex-wrap: nowrap;
+      gap: 8px;
+      font-size: 12px;
+    }
+  }
+
 </style></head>
 <body>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
@@ -1156,146 +1200,62 @@ function escHtml(s){ return String(s || "").replace(/[&<>"']/g, c => ({"&":"&amp
 function cleanOcTitle(s){
   let t = String(s.title || s.id || "");
   if(s.issue_id){
-    t = t.replace(new RegExp("^Issue\\s*#" + s.issue_id + "\\s*[:-]?\\s*", "i"), "");
+    const re = new RegExp("^Issue\\s*#" + String(s.issue_id) + "\\s*[:-]?\\s*", "i");
+    t = t.replace(re, "");
     return `#${escHtml(s.issue_id)} · ${escHtml(t || s.title)}`;
   }
   return escHtml(t);
 }
-
-function fmtTlDate(iso){
-  if(!iso) return "Earlier";
-  const d = new Date(iso);
-  if(isNaN(d.getTime())) return "Earlier";
-  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
-}
-function updateTlBeam(){
-  const wrap = document.getElementById("tl-wrap");
-  const beam = document.getElementById("tl-beam");
-  if(!wrap || !beam) return;
-  const r = wrap.getBoundingClientRect();
-  const vh = window.innerHeight || 800;
-  const pct = Math.max(0, Math.min(100, ((vh * 0.55 - r.top) / Math.max(1, r.height)) * 100));
-  beam.style.height = pct.toFixed(1) + "%";
-}
-window.addEventListener("scroll", updateTlBeam, { passive: true });
-function renderRoadmap(){
-  const D = (typeof data !== "undefined" ? data : null);
-  const sumEl = document.getElementById("rm-summary");
-  const grpEl = document.getElementById("rm-groups");
-  const pctEl = document.getElementById("rm-pct");
-  if(!D || !sumEl || !grpEl) return;
-  const rm = D.roadmap || {};
-  if(!rm.enabled){
-    if(pctEl) pctEl.textContent = "";
-    sumEl.innerHTML = `<div style="color:#52525b;font-size:13px">Configure FORGEJO_API_BASE, FORGEJO_REPO, and FORGEJO_TOKEN in ~/.config/openmonitor/env</div>`;
-    grpEl.innerHTML = "";
-    return;
-  }
-  const s = rm.summary || {};
-  const total = Number(s.total || 0);
-  const pct = Number(s.pct || 0);
-  if(pctEl) pctEl.textContent = `${s.shipped || 0} / ${total} shipped · ${pct}%`;
-  sumEl.innerHTML = `
-    <div class="aj-track" style="height:4px"><div class="aj-fill" style="width:${pct}%"></div></div>
-    <div style="display:flex;gap:16px;flex-wrap:wrap;font-size:12.5px;color:#71717a;font-variant-numeric:tabular-nums">
-      <span><span style="color:#4ade80">●</span> ${s.in_progress || 0} active</span>
-      <span><span style="color:#fbbf24">!</span> ${s.blocked || 0} blocked</span>
-      <span><span style="color:#a1a1aa">○</span> ${s.planned || 0} upcoming</span>
-      <span><span style="color:#52525b">✓</span> ${s.shipped || 0} closed</span>
-    </div>`;
-
-  const items = rm.items || [];
-  const activeAndOpen = items.filter(x => x.status !== "shipped").sort((a, b) => {
-    const rank = { in_progress: 0, blocked: 1, planned: 2 };
-    return (rank[a.status] ?? 9) - (rank[b.status] ?? 9) || Number(b.id) - Number(a.id);
-  });
-  const shipped = items.filter(x => x.status === "shipped").sort((a, b) => {
-    return String(b.updated_at || "").localeCompare(String(a.updated_at || "")) || Number(b.id) - Number(a.id);
-  });
-
-  const chapters = [];
-  if(activeAndOpen.length){
-    chapters.push({ title: "Now", sub: `${activeAndOpen.length} open`, node: activeAndOpen.some(x => x.status === "in_progress") ? "live" : "", list: activeAndOpen });
-  }
-  const byDate = new Map();
-  for(const x of shipped){
-    const lbl = fmtTlDate(x.updated_at);
-    if(!byDate.has(lbl)) byDate.set(lbl, []);
-    byDate.get(lbl).push(x);
-  }
-  for(const [lbl, list] of byDate.entries()){
-    chapters.push({ title: lbl, sub: `${list.length} closed`, node: "done", list });
-  }
-
-  const rowHtml = (x) => {
-    const icon = x.status === "in_progress"
-      ? `<span class="om-dot pulse" style="background:#4ade80;flex-shrink:0"></span>`
-      : x.status === "blocked"
-        ? `<span style="color:#fbbf24;font-size:12px;flex-shrink:0">!</span>`
-        : x.status === "shipped"
-          ? `<span style="color:#4ade80;font-size:12px;flex-shrink:0">✓</span>`
-          : `<span class="om-dot" style="background:#3f3f46;flex-shrink:0"></span>`;
-    const right = x.status === "in_progress"
-      ? `${escHtml(x.stage || "active")}${x.agent ? " · " + escHtml(x.agent) : ""}`
-      : x.status === "shipped"
-        ? `${x.sha ? escHtml(x.sha) : (x.agent ? escHtml(x.agent) : "closed")}${x.duration_sec ? " · " + fmtElapsed(x.duration_sec) : ""}`
-        : (x.milestone ? escHtml(x.milestone) : "upcoming");
-    const href = x.url ? `href="${escHtml(x.url)}" target="_blank" rel="noopener"` : "";
-    const tag = x.url ? "a" : "div";
-    return `<${tag} ${href} style="text-decoration:none;background:#0a0a0c;border-radius:10px;padding:11px 15px;display:flex;justify-content:space-between;align-items:center;gap:12px">
-      <span style="display:flex;align-items:center;gap:10px;font-size:13.5px;color:${x.status==='shipped'?'#a1a1aa':'#e4e4e7'};min-width:0">
-        ${icon}
-        <span style="color:#71717a;flex-shrink:0">#${escHtml(x.id)}</span>
-        <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:420px">${escHtml(x.title)}</span>
-      </span>
-      <span style="font-size:12px;color:${x.status==='in_progress'?'#4ade80':'#52525b'};flex-shrink:0;font-variant-numeric:tabular-nums">${right}</span>
-    </${tag}>`;
-  };
-
-  grpEl.innerHTML = `<div id="tl-wrap" class="tl-wrap">
-    <div class="tl-spine"><div id="tl-beam" class="tl-beam"></div></div>
-    ${chapters.map(c => `
-      <div class="tl-item">
-        <div class="tl-left">
-          <div class="tl-title">${escHtml(c.title)}</div>
-          <div class="tl-sub">${escHtml(c.sub)}</div>
-        </div>
-        <span class="tl-node ${c.node}"></span>
-        <div class="tl-right">${c.list.map(rowHtml).join("")}</div>
-      </div>`).join("")}
-  </div>`;
-  requestAnimationFrame(updateTlBeam);
-}
-
 function renderOpenCodeSection(){
   const D = (typeof data !== "undefined" ? data : null);
   if(!D) return;
-  const active = D.opencode_active || [];
+  const jobs = D.jobs || [];
+  const jobIssueIds = new Set(jobs.map(j => String(j.issue_id || "")).filter(Boolean));
+  // Hide live OpenCode sessions that already have an Active Job card for the same issue_id
+  const active = (D.opencode_active || []).filter(s => {
+    const iid = String(s.issue_id || "");
+    return !iid || !jobIssueIds.has(iid);
+  });
   const recent = (D.opencode_sessions || []).filter(s => !s.active).slice(0, 5);
+
   const aj = document.getElementById("jobs");
   if(aj && active.length){
     const ocRows = active.map(s => {
       const dur = fmtElapsed(s.elapsed || 0);
-      return `<div style="background:#0a0a0c;border-radius:10px;padding:12px 16px;margin-top:8px">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-          <div style="display:flex;align-items:center;gap:10px;font-size:13.5px;color:#fafafa;min-width:0">
+      return `<div class="aj-card">
+        <div class="aj-top">
+          <div class="aj-left">
             <span class="om-dot pulse" style="background:#4ade80;flex-shrink:0"></span>
-            <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:460px">${cleanOcTitle(s)}</span>
+            <span class="aj-slug" style="color:#fafafa">${cleanOcTitle(s)}</span>
           </div>
-          <div style="display:flex;align-items:center;gap:10px;font-size:12.5px;color:#a1a1aa;flex-shrink:0">
+          <div class="aj-right">
             <span>${escHtml(s.agent)} · ${dur} · $${Number(s.cost || 0).toFixed(4)}</span>
-            <button class="jstop" onclick="interruptOc('${escHtml(s.id)}')">Stop</button>
+            <button class="aj-btn danger" onclick="interruptOc('${escHtml(s.id)}')">Stop</button>
           </div>
         </div>
-        <div class="t-bar" style="margin-top:8px"><div class="t-fill ind ok"></div></div>
+        <div class="aj-track"><div class="t-fill ind ok"></div></div>
       </div>`;
     }).join("");
-    if((D.jobs || []).length === 0){
+    if(jobs.length === 0){
       aj.innerHTML = ocRows;
     } else {
       aj.innerHTML += ocRows;
     }
   }
+
+  // Keep Tasks pill badge deduplicated
+  const badge = document.getElementById("task-badge");
+  const totalLive = jobs.length + active.length;
+  if(badge){
+    if(totalLive > 0){
+      badge.style.display = "inline-flex";
+      badge.innerHTML = `<span class="om-dot pulse" style="width:6px;height:6px;margin:0 4px"></span>${totalLive}`;
+    } else {
+      badge.style.display = "none";
+      badge.textContent = "";
+    }
+  }
+
   const el = document.getElementById("oc-sessions-list");
   if(!el) return;
   if(!recent.length){
@@ -1304,7 +1264,9 @@ function renderOpenCodeSection(){
   }
   el.innerHTML = recent.map(s => {
     const isFail = (s.outcome === "failed");
-    const sym = isFail ? `<span style="color:#f87171;font-size:12px;flex-shrink:0">✕</span>` : `<span class="om-dot" style="background:#52525b;flex-shrink:0"></span>`;
+    const sym = isFail
+      ? `<span style="color:#f87171;font-size:12px;flex-shrink:0">✕</span>`
+      : `<span class="om-dot" style="background:#52525b;flex-shrink:0"></span>`;
     const dur = fmtElapsed(s.duration_sec || 0);
     return `<div style="background:#0a0a0c;border-radius:10px;padding:11px 16px">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
@@ -1312,13 +1274,14 @@ function renderOpenCodeSection(){
           ${sym}
           <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:460px">${cleanOcTitle(s)}</span>
         </div>
-        <div style="font-size:12.5px;color:#52525b;flex-shrink:0">
+        <div style="font-size:12.5px;color:#52525b;flex-shrink:0;font-variant-numeric:tabular-nums">
           ${escHtml(s.agent)} · ${dur} · $${Number(s.cost || 0).toFixed(4)}
         </div>
       </div>
     </div>`;
   }).join("");
 }
+
 function renderTasksView(){
   const D = (typeof data !== 'undefined' ? data : null);
   if(!D) return;
@@ -1716,6 +1679,53 @@ document.querySelectorAll(".vbtn").forEach(btn => btn.addEventListener("click", 
 }));
 movePill(document.querySelector(".tab.active")); refresh();
 setInterval(refresh, 5000);
+
+/* om-swipe-init */
+(function(){
+  const VIEWS = ["spend", "tasks", "roadmap"];
+  // Tag the pill container around .vbtn dynamically so desktop & mobile match regardless of class name
+  const firstBtn = document.querySelector(".vbtn[data-view]");
+  if(firstBtn && firstBtn.parentElement){
+    firstBtn.parentElement.classList.add("vswitch");
+  }
+  function getActiveView(){
+    const act = document.querySelector(".vbtn.active[data-view]");
+    return act ? act.getAttribute("data-view") : "spend";
+  }
+  function goView(v){
+    const btn = document.querySelector(`.vbtn[data-view="${v}"]`);
+    if(btn){
+      btn.click();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+  }
+  let sx = 0, sy = 0, st = 0, tracking = false;
+  document.addEventListener("touchstart", (e) => {
+    if(e.touches.length !== 1) { tracking = false; return; }
+    const tgt = e.target;
+    if(tgt && tgt.closest && tgt.closest("button, a, input, select, textarea, svg, .chart-wrap, [data-no-swipe]")){
+      tracking = false;
+      return;
+    }
+    sx = e.touches[0].clientX;
+    sy = e.touches[0].clientY;
+    st = Date.now();
+    tracking = true;
+  }, { passive: true });
+  document.addEventListener("touchend", (e) => {
+    if(!tracking || !e.changedTouches.length) return;
+    tracking = false;
+    const dx = e.changedTouches[0].clientX - sx;
+    const dy = e.changedTouches[0].clientY - sy;
+    const dt = Date.now() - st;
+    if(dt > 600 || Math.abs(dx) < 55 || Math.abs(dx) < Math.abs(dy) * 1.4) return;
+    const idx = VIEWS.indexOf(getActiveView());
+    if(idx === -1) return;
+    if(dx < 0 && idx < VIEWS.length - 1) goView(VIEWS[idx + 1]);
+    else if(dx > 0 && idx > 0) goView(VIEWS[idx - 1]);
+  }, { passive: true });
+})();
+
 </script></body></html>""".encode()
 
 class H(BaseHTTPRequestHandler):
