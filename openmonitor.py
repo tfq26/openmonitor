@@ -654,6 +654,99 @@ def fetch_roadmap(jobs, oc_active, recent_runs):
     }
 
 
+
+import hashlib
+import struct
+import zlib
+
+APP_VERSION = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12]
+
+ICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">'
+    '<rect width="512" height="512" rx="112" fill="#000000"/>'
+    '<rect x="132" y="292" width="60" height="108" rx="18" fill="#4ade80"/>'
+    '<rect x="226" y="212" width="60" height="188" rx="18" fill="#4ade80"/>'
+    '<rect x="320" y="116" width="60" height="284" rx="18" fill="#fafafa"/>'
+    '</svg>'
+).encode("utf-8")
+
+def _make_icon_png(size):
+    # Pure Python RGBA PNG generator for crisp #000 + ascending bars logo
+    def _chunk(tag, data):
+        return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xffffffff)
+
+    scale = size / 512.0
+    def _in_rrect(x, y, rx, ry, rw, rh, rad):
+        cx = min(max(x, rx + rad), rx + rw - rad)
+        cy = min(max(y, ry + rad), ry + rh - rad)
+        dx, dy = x - cx, y - cy
+        return dx * dx + dy * dy <= rad * rad
+
+    rows = bytearray()
+    for py in range(size):
+        rows.append(0)  # filter type 0
+        y = (py + 0.5) / scale
+        for px in range(size):
+            x = (px + 0.5) / scale
+            if _in_rrect(x, y, 132, 292, 60, 108, 18) or _in_rrect(x, y, 226, 212, 60, 188, 18):
+                rows.extend((74, 222, 128, 255))   # #4ade80
+            elif _in_rrect(x, y, 320, 116, 60, 284, 18):
+                rows.extend((250, 250, 250, 255))  # #fafafa
+            else:
+                rows.extend((0, 0, 0, 255))        # #000000
+    ihdr = struct.pack("!IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    idat = zlib.compress(bytes(rows), 9)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+ICON_192_PNG = _make_icon_png(192)
+ICON_512_PNG = _make_icon_png(512)
+
+MANIFEST_JSON = json.dumps({
+    "name": "OpenMonitor",
+    "short_name": "OpenMonitor",
+    "description": "Live AI spend, tasks, and roadmap monitor",
+    "start_url": "/",
+    "display": "standalone",
+    "background_color": "#000000",
+    "theme_color": "#000000",
+    "icons": [
+        {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"},
+        {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+    ],
+}).encode("utf-8")
+
+SW_JS = f"""const CACHE = "openmonitor-{APP_VERSION}";
+self.addEventListener("install", (e) => {{
+  self.skipWaiting();
+}});
+self.addEventListener("activate", (e) => {{
+  e.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim())
+  );
+}});
+self.addEventListener("fetch", (e) => {{
+  const req = e.request;
+  if (req.method !== "GET") return;
+  const url = new URL(req.url);
+  if (url.pathname.startsWith("/api") || url.pathname === "/sw.js" || url.pathname === "/") {{
+    e.respondWith(fetch(req).catch(() => caches.match(req)));
+    return;
+  }}
+  e.respondWith(
+    fetch(req)
+      .then((res) => {{
+        const copy = res.clone();
+        caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {{}});
+        return res;
+      }})
+      .catch(() => caches.match(req))
+  );
+}});
+""".encode("utf-8")
+
 def get_json(url, bearer):
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {bearer}"})
     with urllib.request.urlopen(req, timeout=8) as r:
@@ -798,6 +891,7 @@ def fetch_spend():
         "fail_reasons": fail_reasons,
         "bottlenecks": bottlenecks,
         "opencode_active": fetch_opencode_sessions()[0],
+        "version": APP_VERSION,
         "opencode_sessions": fetch_opencode_sessions()[1],
         "roadmap": fetch_roadmap(jobs, fetch_opencode_sessions()[0], load_runs()),
     }
@@ -1001,7 +1095,14 @@ HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport"
     }
   }
 
-</style></head>
+</style>  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="apple-touch-icon" sizes="192x192" href="/apple-touch-icon.png" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <meta name="theme-color" content="#000000" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="OpenMonitor" />
+</head>
 <body>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <div id="chart-pop" class="chart-pop"></div>
@@ -1832,6 +1933,52 @@ setInterval(refresh, 5000);
   }, { passive: true });
 })();
 
+
+/* om-pwa-updater */
+(function(){
+  let swReg = null;
+  let reloading = false;
+  if("serviceWorker" in navigator){
+    navigator.serviceWorker.register("/sw.js").then(reg => {
+      swReg = reg;
+      reg.update().catch(() => {});
+    }).catch(() => {});
+  }
+  async function checkVersion(){
+    if(reloading) return;
+    try{
+      const r = await fetch("/api", { cache: "no-store" });
+      if(!r.ok) return;
+      const d = await r.json();
+      const v = d && d.version;
+      if(!v) return;
+      if(!window.__OM_VERSION){
+        window.__OM_VERSION = v;
+        return;
+      }
+      if(window.__OM_VERSION !== v){
+        reloading = true;
+        try { if(swReg) await swReg.update(); } catch(_){}
+        try {
+          if("caches" in window){
+            const keys = await caches.keys();
+            await Promise.all(keys.map(k => caches.delete(k)));
+          }
+        } catch(_){}
+        location.reload();
+      }
+    }catch(_){}
+  }
+  document.addEventListener("visibilitychange", () => {
+    if(document.visibilityState === "visible"){
+      if(swReg) swReg.update().catch(() => {});
+      checkVersion();
+    }
+  });
+  setInterval(checkVersion, 30000);
+  checkVersion();
+})();
+
 </script></body></html>""".encode()
 
 class H(BaseHTTPRequestHandler):
@@ -1842,6 +1989,16 @@ class H(BaseHTTPRequestHandler):
         b = json.dumps(obj).encode()
         self.send_response(code); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(b)
     def do_GET(self):
+        if self.path.split("?")[0] == "/icon.svg":
+            self.send_response(200); self.send_header("Content-Type", "image/svg+xml"); self.send_header("Cache-Control", "public, max-age=86400"); self.end_headers(); self.wfile.write(ICON_SVG); return
+        if self.path.split("?")[0] in ("/icon-192.png", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"):
+            self.send_response(200); self.send_header("Content-Type", "image/png"); self.send_header("Cache-Control", "public, max-age=86400"); self.end_headers(); self.wfile.write(ICON_192_PNG); return
+        if self.path.split("?")[0] == "/icon-512.png":
+            self.send_response(200); self.send_header("Content-Type", "image/png"); self.send_header("Cache-Control", "public, max-age=86400"); self.end_headers(); self.wfile.write(ICON_512_PNG); return
+        if self.path.split("?")[0] == "/manifest.webmanifest":
+            self.send_response(200); self.send_header("Content-Type", "application/manifest+json"); self.send_header("Cache-Control", "no-cache"); self.end_headers(); self.wfile.write(MANIFEST_JSON); return
+        if self.path.split("?")[0] == "/sw.js":
+            self.send_response(200); self.send_header("Content-Type", "application/javascript"); self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(SW_JS); return
         if self.path.startswith("/api"): self.send_json(fetch_spend())
         elif self.path.startswith("/control"):
             d = fetch_spend()
